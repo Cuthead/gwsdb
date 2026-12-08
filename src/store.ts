@@ -269,16 +269,8 @@ export async function isKnownGood(db: D1Database, ip: string): Promise<boolean> 
 	return row?.e === 1;
 }
 
-// allKnownGoodIPs returns every IP in the tracked pool -- the China box's
-// ingest flow fetches this once per run to filter a scan's failures down to
-// only IPs already known reachable (mirroring Go's old inline SaveScan gate)
-// before ever sending them to Cloudflare, rather than paying for a D1 lookup
-// per distinct failing IP in the log (which, at gscan_quic's LogLevel: 5,
-// can be tens of thousands per scan).
-export async function allKnownGoodIPs(db: D1Database): Promise<string[]> {
-	const { results } = await db.prepare(`SELECT ip FROM ip_pool`).all<{ ip: string }>();
-	return results.map((r) => r.ip);
-}
+// allKnownGoodIPs was folded into src/pool.ts's snapshotKnownGoodIPs (the
+// scanner's GET /ingest now serves from the pool_snapshot render cache).
 
 // topIPsForPublish returns up to limit IPs of the given address family
 // (4 or 6) to publish as DNS records, most-seen first with lowest RTT

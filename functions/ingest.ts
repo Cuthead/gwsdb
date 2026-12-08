@@ -7,10 +7,10 @@
 // it. No decompression, no regex, no streaming.
 import { checkBearerAuth } from "../src/auth";
 import { normalizeIPAddress } from "../src/ipAddr";
+import { snapshotKnownGoodIPs } from "../src/pool";
 import { runPTRRefresh } from "../src/ptrRefresh";
 import { syncPublish } from "../src/publish";
 import {
-	allKnownGoodIPs,
 	type CheckRow,
 	coalesceCheckRows,
 	insertCheckRows,
@@ -28,9 +28,12 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	// flusher, which fetches once per flush and then POSTs — bumping
 	// poolVersion — so every subsequent GET sees a fresh version and a
 	// version-keyed cache would never hit. The scanner instead keeps the
-	// known-good set in memory and refreshes it hourly (see
-	// internal/scan/flush.go), so this endpoint is only hit ~24x/day.
-	const ips = await allKnownGoodIPs(env.DB);
+	// known-good set in memory and refreshes it well under the snapshot's
+	// max age (see internal/scan/flush.go), so this endpoint is only hit
+	// ~32x/day. It serves from the pool_snapshot render cache when fresh
+	// (~85 chunk rows instead of a ~24k-row table scan) and doubles as
+	// the snapshot's background refresher, keeping crawler renders cheap.
+	const ips = await snapshotKnownGoodIPs(env.DB);
 	return Response.json({ ips });
 };
 

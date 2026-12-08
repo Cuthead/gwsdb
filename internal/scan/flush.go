@@ -109,7 +109,10 @@ func (s *Scanner) flushFinal() {
 // the retention window), which self-corrects on the next refresh and is
 // harmless in between — a failure row for a since-pruned IP is written to
 // ip_checks but updatePoolBatch's UPDATE is a no-op for a non-pool IP.
-const knownGoodRefreshInterval = time.Hour
+// Kept well under the server-side snapshot's max age (src/pool.ts's
+// SNAPSHOT_MAX_AGE, 60m) so the GET also serves as the render cache's
+// background refresher while the scanner runs.
+const knownGoodRefreshInterval = 45 * time.Minute
 
 // maintenanceInterval keeps expensive PTR refresh and DNS publication work
 // on the old cadence while check ingestion runs as frequent micro-batches.
@@ -157,8 +160,14 @@ func (s *Scanner) flush(ctx context.Context) bool {
 		fresh, err := ingest.FetchKnownGood(flushCtx, s.cfg.APIBase, s.cfg.Token)
 		if err != nil {
 			if s.knownGood == nil {
-				log.Printf("scan: flush: fetch known-good: %v — retaining %d checks for next flush", err, len(checks))
-				s.requeue(checks, scanned)
+				// Cold start with the API failing (e.g. D1's daily quota
+				// exhausted): FilterChecks with a nil set drops every
+				// failure anyway, so retain successes only — requeuing the
+				// raw buffer would grow it at the full probe rate for as
+				// long as the outage lasts.
+				kept := requeueSuccesses(checks)
+				s.requeue(kept, scanned)
+				log.Printf("scan: flush: fetch known-good: %v — retaining %d successes for next flush", err, len(kept))
 				return false
 			}
 			// Stale set is still serviceable; retry the fetch next flush.
@@ -179,8 +188,13 @@ func (s *Scanner) flush(ctx context.Context) bool {
 	pruneIPs := s.pruneCandidates(filtered, maintenance)
 	pruneOK, err := ingest.Submit(flushCtx, s.cfg.APIBase, s.cfg.Token, filtered, maintenance, pruneIPs)
 	if err != nil {
-		log.Printf("scan: flush: submit: %v — retaining %d checks for next flush", err, len(checks))
-		s.requeue(checks, scanned)
+		// Retain only the rows that would actually submit (successes +
+		// known-good failures), not the raw buffer: an extended outage
+		// (D1 daily quota exhausted, API down) must not accumulate every
+		// probe result in memory at ~10/s for its whole duration. The
+		// retained set re-filters idempotently on each retry.
+		s.requeue(filtered, scanned)
+		log.Printf("scan: flush: submit: %v — retaining %d checks for next flush", err, len(filtered))
 		return false
 	}
 	maintenanceComplete := maintenance && pruneOK
@@ -239,12 +253,39 @@ func (s *Scanner) recordPruneCandidates(checks []store.IPCheck, maintenance bool
 	}
 }
 
+// requeueSuccesses keeps only OK rows from a raw check buffer -- used on
+// the known-good fetch failure path when no set exists yet: FilterChecks
+// with a nil set drops every failure, so retaining them would just grow
+// memory until the fetch succeeds.
+func requeueSuccesses(checks []store.IPCheck) []store.IPCheck {
+	kept := make([]store.IPCheck, 0, len(checks))
+	for _, c := range checks {
+		if c.OK {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+// maxRetainedChecks is the flush buffer's hard cap. The filtered requeue
+// keeps growth at the real-event rate (a few per second at worst), so the
+// cap is a belt-and-braces bound against unbounded memory during extended
+// submit outages -- a quota-blocked day accumulates well under 50k. When
+// it fires, the oldest rows go first (same lost-data class as a restart:
+// rechecks and scan hits rediscover them).
+const maxRetainedChecks = 50_000
+
 // requeue puts checks back at the front of the buffer if a flush failed,
 // so they're retried next window instead of being lost. scanned is
 // restored too so the next flush's probe count reflects the full window.
 func (s *Scanner) requeue(checks []store.IPCheck, scanned int) {
 	s.mu.Lock()
 	s.checks = append(checks, s.checks...)
+	if len(s.checks) > maxRetainedChecks {
+		dropped := len(s.checks) - maxRetainedChecks
+		s.checks = s.checks[dropped:]
+		log.Printf("scan: flush: retained-checks cap %d reached, dropping %d oldest", maxRetainedChecks, dropped)
+	}
 	s.inFlightChecks = nil
 	s.scannedCount += scanned
 	s.mu.Unlock()
