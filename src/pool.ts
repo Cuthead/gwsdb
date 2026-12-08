@@ -113,13 +113,19 @@ interface PoolSnapshot {
 let refreshInFlight: Promise<void> | null = null;
 
 // loadPoolSnapshot assembles the current pool_snapshot payload. Returns
-// null only when the table is empty (first request after the migration);
-// callers decide whether a non-usable (too old) snapshot triggers a
-// rebuild.
+// null when the table is empty -- or missing entirely (migration 0021 not
+// applied yet) or otherwise unreadable -- so callers fall back to the
+// pre-snapshot live-query behavior instead of erroring.
 async function loadPoolSnapshot(db: D1Database): Promise<PoolSnapshot | null> {
-	const { results } = await db
-		.prepare(`SELECT id, version, generated_at, payload FROM pool_snapshot ORDER BY id`)
-		.all<SnapshotChunkRow>();
+	let results: SnapshotChunkRow[];
+	try {
+		({ results } = await db
+			.prepare(`SELECT id, version, generated_at, payload FROM pool_snapshot ORDER BY id`)
+			.all<SnapshotChunkRow>());
+	} catch (err) {
+		console.error("pool: snapshot read failed, serving live:", err);
+		return null;
+	}
 	if (results.length === 0) return null;
 
 	let maxVersion = results[0]!.version;
