@@ -59,7 +59,7 @@ Usage:
   gwsdb recheck     -ip IP -scanner-config PATH [-timeout 10s]   (ad-hoc: probe one IP, print result, submit it)
   gwsdb scan        -scanner-config PATH [-scanner-dir PATH] [-mode SNI] [-ip-range PATH...]
                     [-ipv4-worker 6] [-ipv6-worker 1] [-ipv4-recheck-worker 2] [-ipv6-recheck-worker 1]
-                    [-interval 1s] [-timeout 10s] [-flush 10s] [-flush-size 100] [-success-interval 48h]
+                    [-interval 1s] [-timeout 10s] [-flush 10s] [-flush-size 100] [-success-interval 72h]
                     [-probe-addr 0.0.0.0:8787] [-probe-token SECRET]
                                 (always-on: probes random IPs from CIDR range files, flushes to $GWSDB_API
                                  every -flush, serves on-demand probes via VPC proxy Worker — replaces scan_and_ingest.sh + recheck_and_submit.sh)
@@ -328,7 +328,7 @@ func runScan(args []string) {
 	probeTimeout := fs.Duration("timeout", 10*time.Second, "per-probe timeout")
 	flushInterval := fs.Duration("flush", 10*time.Second, "maximum time to buffer checks before submitting them to the API")
 	flushSize := fs.Int("flush-size", 100, "submit early when this many checks are buffered")
-	successInterval := fs.Duration("success-interval", 48*time.Hour, "minimum time between persisted success heartbeats per IP (scan hits on known IPs share the same window); halves D1 write volume versus the old 24h at the cost of a staler Last Reachable column")
+	successInterval := fs.Duration("success-interval", 72*time.Hour, "minimum time between persisted success heartbeats per IP (scan hits on known IPs share the same window); longer = fewer D1 writes, in exchange for a staler Last Reachable column and slower times_seen/RTT updates -- status flips stay immediate either way")
 	probeAddr := fs.String("probe-addr", "0.0.0.0:8787", "address for the on-demand probe HTTP server (reached by the gwsdb-probe Worker via Cloudflare Mesh); empty disables it")
 	probeToken := fs.String("probe-token", "", "shared secret authenticating probe requests (X-Probe-Token header); must match the Cloudflare side's PROBE_TOKEN. Required if -probe-addr is set")
 	fs.Parse(args)

@@ -125,13 +125,15 @@ func New(cfg Config) *Scanner {
 	// Success heartbeats: a pool row is rewritten (ip_checks insert +
 	// ip_pool upsert, ~6 rows written per IP) every time a success is
 	// persisted, so the heartbeat interval is the main lever on ingest
-	// write volume. 48h halves the per-IP write rate versus the old 24h
-	// while keeping "Last Reachable" on the home page fresh to within two
-	// days. The +1s mirrors the old recheckSuccessInterval: /api/pool
-	// formats lastSeen to whole seconds, and the extra second prevents
-	// persisting a heartbeat up to 999ms before the true boundary.
+	// write volume. 72h drops the per-IP write rate to a third of the old
+	// 24h; the only things it makes stale are display fields (Last
+	// Reachable, times_seen, last RTT), since failures and post-failure
+	// recoveries persist immediately regardless. The +1s mirrors the old
+	// recheckSuccessInterval: /api/pool formats lastSeen to whole seconds,
+	// and the extra second prevents persisting a heartbeat up to 999ms
+	// before the true boundary.
 	if cfg.SuccessInterval <= 0 {
-		cfg.SuccessInterval = 48*time.Hour + time.Second
+		cfg.SuccessInterval = 72*time.Hour + time.Second
 	}
 	return &Scanner{
 		cfg:           cfg,
