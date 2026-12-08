@@ -104,9 +104,15 @@ const POOL_UPSERT_CHUNK = 400;
 // history_count is maintained incrementally -- incremented by the number of
 // rows newer than the pool row's previous last_checked_at, an indexed range
 // that per-IP-per-flush is 1-2 rows, instead of recounting the IP's whole
-// history (~106 rows read per upsert, ~1M/day). Over-counts (retry flushes
-// whose inserts were ON CONFLICT no-ops) only ever trigger pruning early,
-// and pruneCheckHistory's recompute snaps the count back to exact.
+// history (~70 rows read per upsert, ~1M rows/day -- SQLite evaluates VALUES
+// subqueries on every attempted insert, including the 99% that take the ON
+// CONFLICT DO UPDATE branch and discard them). The fresh-INSERT branch stores
+// a constant 1 instead: a genuinely new pool row's only ip_checks rows are
+// this batch's 1-2, and the rare re-added-after-eviction IP under-counts
+// until pruneCheckHistory's recompute snaps the count back to exact (an
+// under-count only ever delays pruning/eviction, never triggers it early).
+// Over-counts (retry flushes whose inserts were ON CONFLICT no-ops) also
+// only ever trigger pruning early, which the same recompute corrects.
 //
 // The failure UPDATE carries the same dedup gate as insertCheckSQL so a gated
 // insert never has a dangling pool update: it only fires on an ok->fail
@@ -139,8 +145,7 @@ export async function updatePoolBatch(db: D1Database, rows: CheckRow[]): Promise
 				return db
 					.prepare(
 						`INSERT INTO ip_pool (ip, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, revision, history_count)
-						 VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT version FROM pool_revision WHERE singleton = 1),
-							(SELECT COUNT(*) FROM ip_checks WHERE ip = ?))
+						 VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT version FROM pool_revision WHERE singleton = 1), 1)
 						 ON CONFLICT(ip) DO UPDATE SET
 							scan_mode = excluded.scan_mode,
 							last_seen = excluded.last_seen,
@@ -160,7 +165,6 @@ export async function updatePoolBatch(db: D1Database, rows: CheckRow[]): Promise
 						success.rttMs ?? 0,
 						latestTS,
 						latest.ok ? 1 : 0,
-						latest.ip,
 					);
 			}
 			return db
@@ -352,28 +356,24 @@ export async function ipStatusFor(db: D1Database, ip: string): Promise<IPStatus 
 }
 
 // overview computes the home page's summary stats. totalKnownIPs/totalChecks
-// come from ip_pool (the maintained table, ~7600 rows) rather than ip_checks
-// (the append-only history, 134k+ rows and growing) -- a full ip_pool scan
-// is ~18x cheaper than a single COUNT(*) on ip_checks.
+// are display-only scoreboard numbers, so they're served from totals persisted
+// on the pool_revision singleton row (migration 0020) and recomputed at most
+// once per OVERVIEW_TOTALS_TTL -- a full ip_pool scan (~24k rows read) only on
+// that recompute. This used to be a per-colo caches.default entry (24h TTL,
+// ~36 scan/day from colo misses) and before that a scan on every render;
+// /api/pool and /api/pool/changes both call overview per render, and those
+// endpoints' own version-keyed response caches miss on nearly every scanner
+// flush (pool_revision moves ~constantly), so any cache keyed tighter than
+// this TTL just re-scans.
 //
 // totalChecks is SUM(times_seen), i.e. total successful checks across all
 // IPs -- semantically "how many times have we confirmed IPs reachable"
 // rather than "how many probe results exist" (which includes failures).
-// This is more meaningful for visitors and avoids the ip_checks scan.
 //
-// SQLite has no maintained row count, so COUNT(*)+SUM must scan all of
-// ip_pool on every call (~7.8k rows read). overview runs on every /api/pool
-// and /api/pool/changes cache miss, and those endpoints' per-version cache
-// keys move on every scanner flush, so the misses are near-constant -- this
-// was the second-biggest rows-read offender in D1 metrics. The two totals
-// are display-only scoreboard numbers, so they're served from a TTL'd
-// caches.default entry (shared per colo) and allowed to lag a day.
 // lastCheckAt/scanMode stay live: reading the newest ip_checks row by rowid
 // tail is a 1-row seek, so freshness where a visitor would actually notice
-// it costs ~nothing (and saves maintaining idx_ip_pool_last_checked_at,
-// which every pool mutation had to rewrite -- see migration 0017).
-const OVERVIEW_AGG_TTL_SECONDS = 24 * 60 * 60;
-const OVERVIEW_AGG_CACHE_URL = "https://gwsdb.internal/api/overview-aggregates";
+// it costs ~nothing.
+const OVERVIEW_TOTALS_TTL_MS = 6 * 60 * 60 * 1000;
 
 interface OverviewAggregates {
 	totalKnownIPs: number;
@@ -381,9 +381,22 @@ interface OverviewAggregates {
 }
 
 async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggregates> {
-	const cache = caches.default;
-	const hit = await cache.match(OVERVIEW_AGG_CACHE_URL);
-	if (hit) return hit.json<OverviewAggregates>();
+	interface RevisionRow {
+		version: number;
+		total_ips: number | null;
+		total_checks: number | null;
+		totals_at: string | null;
+	}
+	const row = await db
+		.prepare(`SELECT version, total_ips, total_checks, totals_at FROM pool_revision WHERE singleton = 1`)
+		.first<RevisionRow>();
+	const fresh =
+		row?.totals_at !== null &&
+		row?.totals_at !== undefined &&
+		Date.now() - new Date(row.totals_at).getTime() < OVERVIEW_TOTALS_TTL_MS;
+	if (row && fresh) {
+		return { totalKnownIPs: row.total_ips ?? 0, totalChecks: row.total_checks ?? 0 };
+	}
 	const agg = await db
 		.prepare(`SELECT COUNT(*) AS totalKnownIPs, COALESCE(SUM(times_seen), 0) AS totalChecks FROM ip_pool`)
 		.first<OverviewAggregates>();
@@ -391,12 +404,14 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 		totalKnownIPs: agg?.totalKnownIPs ?? 0,
 		totalChecks: agg?.totalChecks ?? 0,
 	};
-	// Fire-and-forget: if the isolate dies mid-put, the next request just
-	// misses and pays one full scan again -- no correctness at stake.
-	void cache.put(
-		OVERVIEW_AGG_CACHE_URL,
-		Response.json(out, { headers: { "Cache-Control": `public, max-age=${OVERVIEW_AGG_TTL_SECONDS}` } }),
-	);
+	// Fire-and-forget backfill: a concurrent isolate racing the recompute just
+	// writes the same numbers; correctness is unaffected (totals lag by
+	// design).
+	void db
+		.prepare(`UPDATE pool_revision SET total_ips = ?, total_checks = ?, totals_at = ? WHERE singleton = 1`)
+		.bind(out.totalKnownIPs, out.totalChecks, toSQLiteDateTime(new Date()))
+		.run()
+		.catch((err: unknown) => console.error("overview: persist totals:", err));
 	return out;
 }
 
@@ -519,8 +534,22 @@ interface PTRCacheRow {
 	checked_at: string;
 }
 
-// getPTR returns a cached PTR/geo lookup for ip if present and not past its
-// observed DNS TTL (checked_at + ttl_seconds).
+// PTR_SERVE_WINDOW_MS bounds how long a cached PTR entry is served to
+// /query readers without a live re-resolution. It deliberately ignores the
+// observed DNS TTL (typically ~1h): the background round-robin refresh only
+// re-queries each pool IP every ~30 days, so taking the TTL literally made
+// nearly every query-page view of a pool IP a cache miss -- each miss paid a
+// live DoH round trip plus a savePTR write batch (ptr_cache upsert +
+// ip_pool.ptr_checked_at + a pool revision bump), ~12k times/day. Within the
+// serve window a read is one row read and zero writes; past it the next read
+// refills live (amortized to ~1 refill per IP per window for enumeration
+// traffic). Google's PTR records are stable enough that serving up to 7 days
+// stale is invisible on a display-only field.
+const PTR_SERVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+// getPTR returns a cached PTR/geo lookup for ip if present and not older than
+// the serve window above. ttl_seconds is still stored (the observed DNS TTL)
+// but no longer gates serving.
 export async function getPTR(db: D1Database, ip: string): Promise<PTRCacheEntry | null> {
 	const row = await db
 		.prepare(`SELECT ip, ptr_hostname, lookup_ok, ttl_seconds, checked_at FROM ptr_cache WHERE ip = ?`)
@@ -528,7 +557,7 @@ export async function getPTR(db: D1Database, ip: string): Promise<PTRCacheEntry 
 		.first<PTRCacheRow>();
 	if (!row) return null;
 	const checkedAt = fromSQLiteDateTime(row.checked_at)!;
-	if (Date.now() - checkedAt.getTime() > row.ttl_seconds * 1000) return null;
+	if (Date.now() - checkedAt.getTime() > PTR_SERVE_WINDOW_MS) return null;
 	return {
 		ip: row.ip,
 		ptrHostnames: splitStrings(row.ptr_hostname ?? ""),
@@ -539,39 +568,58 @@ export async function getPTR(db: D1Database, ip: string): Promise<PTRCacheEntry 
 }
 
 // savePTR upserts a PTR lookup result into the general cache and, in the
-// same db.batch() (one D1 call), bumps ip_pool.ptr_checked_at for that IP --
-// the round-robin cursor pendingIPsForPTRRefresh orders on. The UPDATE is a
-// harmless no-op for IPs not currently in ip_pool (e.g. ad-hoc /query?ip=
+// same db.batch(), advances ip_pool.ptr_checked_at for that IP -- the
+// round-robin cursor pendingIPsForPTRRefresh orders on. The ip_pool UPDATE is
+// a harmless no-op for IPs not currently in ip_pool (e.g. ad-hoc /query?ip=
 // lookups on an IP that isn't a pool member): see migration 0005's comment
 // for why ptr_checked_at can't just be read off ptr_cache.checked_at instead.
+//
+// A pool revision bump (and the row's revision assignment) happens ONLY when
+// the stored hostname string actually changes -- a PTR refresh that resolves
+// to the same hostnames is invisible to every pool view, and bumping anyway
+// moved pool_version on every query-page cache refill, invalidating the
+// version-keyed /api/pool edge caches for all visitors (~12k bumps/day at the
+// worst). The old hostname is read in a separate query (D1 caps bound
+// parameters per statement well under the batch chunk size); for an IP with
+// no ptr_cache row yet, a non-empty new hostname counts as changed, and two
+// empty strings count as unchanged (a no-PTR result changes nothing
+// displayed).
+const ptrCacheUpsertSQL = `INSERT INTO ptr_cache (ip, ptr_hostname, lookup_ok, ttl_seconds, checked_at)
+	VALUES (?, ?, ?, ?, ?)
+	ON CONFLICT(ip) DO UPDATE SET
+		ptr_hostname = excluded.ptr_hostname,
+		lookup_ok    = excluded.lookup_ok,
+		ttl_seconds  = excluded.ttl_seconds,
+		checked_at   = excluded.checked_at`;
+
+const ptrCursorUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ? WHERE ip = ?`;
+const ptrCursorRevisionUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ?, revision = (SELECT version FROM pool_revision WHERE singleton = 1) WHERE ip = ?`;
+
+// SELECT old hostnames for comparison, in chunks only because of D1's bound
+// parameter cap per statement (not because of cost -- this reads one row per
+// entry).
+async function currentPTRHostnames(db: D1Database, ips: string[]): Promise<Map<string, string>> {
+	const out = new Map<string, string>();
+	for (let i = 0; i < ips.length; i += 95) {
+		const chunk = ips.slice(i, i + 95);
+		const placeholders = chunk.map(() => "?").join(",");
+		const { results } = await db
+			.prepare(`SELECT ip, COALESCE(ptr_hostname, '') AS h FROM ptr_cache WHERE ip IN (${placeholders})`)
+			.bind(...chunk)
+			.all<{ ip: string; h: string }>();
+		for (const row of results) out.set(row.ip, row.h);
+	}
+	return out;
+}
+
 export async function savePTR(db: D1Database, e: PTRCacheEntry): Promise<void> {
-	const checkedAt = toSQLiteDateTime(e.checkedAt);
-	await db.batch([
-		bumpPoolRevision(db),
-		db
-			.prepare(
-				`INSERT INTO ptr_cache (ip, ptr_hostname, lookup_ok, ttl_seconds, checked_at)
-				VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT(ip) DO UPDATE SET
-					ptr_hostname = excluded.ptr_hostname,
-					lookup_ok    = excluded.lookup_ok,
-					ttl_seconds  = excluded.ttl_seconds,
-					checked_at   = excluded.checked_at`,
-			)
-			.bind(e.ip, joinStrings(e.ptrHostnames), e.lookupOk ? 1 : 0, e.ttlSeconds, checkedAt),
-		db
-			.prepare(
-				`UPDATE ip_pool SET ptr_checked_at = ?, revision = (SELECT version FROM pool_revision WHERE singleton = 1) WHERE ip = ?`,
-			)
-			.bind(checkedAt, e.ip),
-	]);
+	await savePTRBatch(db, [e]);
 }
 
 // PTR_BATCH_CHUNK caps how many entries one savePTRBatch db.batch() call
-// covers. Each entry is 2 statements (same as savePTR), and D1's Free plan
-// caps a batch() call at 1,000 statements -- 400 keeps every chunk at 800,
-// with headroom for Paid's higher per-statement bound parameter accounting
-// to not matter here (each statement only binds a handful of params).
+// covers. Each entry is 2 statements (cursor update + cache upsert), plus at
+// most one revision bump per chunk, and D1's Free plan caps a batch() call
+// at 1,000 statements -- 400 keeps every chunk at 801.
 const PTR_BATCH_CHUNK = 400;
 
 // savePTRBatch is savePTR for many IPs in one ptrRefresh.ts run --
@@ -584,30 +632,28 @@ const PTR_BATCH_CHUNK = 400;
 // IPs were resolved.
 export async function savePTRBatch(db: D1Database, entries: PTRCacheEntry[]): Promise<void> {
 	if (entries.length === 0) return;
+	const oldHostnames = await currentPTRHostnames(
+		db,
+		entries.map((e) => e.ip),
+	);
 	for (let i = 0; i < entries.length; i += PTR_BATCH_CHUNK) {
 		const chunk = entries.slice(i, i + PTR_BATCH_CHUNK);
-		const statements = chunk.flatMap((e) => {
+		let anyChanged = false;
+		const statements = chunk.map((e) => {
 			const checkedAt = toSQLiteDateTime(e.checkedAt);
+			const hostname = joinStrings(e.ptrHostnames);
+			const changed = (oldHostnames.get(e.ip) ?? "") !== hostname;
+			anyChanged = anyChanged || changed;
 			return [
 				db
-					.prepare(
-						`INSERT INTO ptr_cache (ip, ptr_hostname, lookup_ok, ttl_seconds, checked_at)
-						VALUES (?, ?, ?, ?, ?)
-						ON CONFLICT(ip) DO UPDATE SET
-							ptr_hostname = excluded.ptr_hostname,
-							lookup_ok    = excluded.lookup_ok,
-							ttl_seconds  = excluded.ttl_seconds,
-							checked_at   = excluded.checked_at`,
-					)
-					.bind(e.ip, joinStrings(e.ptrHostnames), e.lookupOk ? 1 : 0, e.ttlSeconds, checkedAt),
-				db
-					.prepare(
-						`UPDATE ip_pool SET ptr_checked_at = ?, revision = (SELECT version FROM pool_revision WHERE singleton = 1) WHERE ip = ?`,
-					)
+					.prepare(changed ? ptrCursorRevisionUpdateSQL : ptrCursorUpdateSQL)
 					.bind(checkedAt, e.ip),
+				db.prepare(ptrCacheUpsertSQL).bind(e.ip, hostname, e.lookupOk ? 1 : 0, e.ttlSeconds, checkedAt),
 			];
 		});
-		await db.batch([bumpPoolRevision(db), ...statements]);
+		// The bump leads the batch so changed rows read the freshly bumped
+		// version in their revision assignment above.
+		await db.batch(anyChanged ? [bumpPoolRevision(db), ...statements.flat()] : statements.flat());
 	}
 }
 
@@ -647,8 +693,14 @@ interface HostCacheRow {
 	checked_at: string;
 }
 
-// getHost returns a cached forward A/AAAA lookup for hostname if present
-// and not past its observed DNS TTL (see getPTR).
+// HOST_SERVE_WINDOW_MS is getHost's equivalent of PTR_SERVE_WINDOW_MS -- see
+// that comment. Forward A/AAAA records for 1e100.net hostnames are stable, so
+// serving up to 24h stale keeps repeat /query hostname lookups at one row
+// read instead of a live DoH refill + host_cache write each.
+const HOST_SERVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+// getHost returns a cached forward A/AAAA lookup for hostname if present and
+// not older than the serve window above.
 export async function getHost(db: D1Database, hostname: string): Promise<HostCacheEntry | null> {
 	const row = await db
 		.prepare(`SELECT hostname, ipv4, ipv6, lookup_ok, ttl_seconds, checked_at FROM host_cache WHERE hostname = ?`)
@@ -656,7 +708,7 @@ export async function getHost(db: D1Database, hostname: string): Promise<HostCac
 		.first<HostCacheRow>();
 	if (!row) return null;
 	const checkedAt = fromSQLiteDateTime(row.checked_at)!;
-	if (Date.now() - checkedAt.getTime() > row.ttl_seconds * 1000) return null;
+	if (Date.now() - checkedAt.getTime() > HOST_SERVE_WINDOW_MS) return null;
 	return {
 		hostname: row.hostname,
 		ipv4: splitStrings(row.ipv4 ?? ""),
@@ -822,18 +874,63 @@ export async function ipHistory(db: D1Database, ip: string, limit: number, offse
 // lookups (functions/query.ts, per-UTC-hour).
 export type RateLimitKind = "probe" | "query";
 
+// "query" limits are counted in per-isolate memory rather than D1: the
+// statement cost of a D1 counter (SELECT + INSERT ... ON CONFLICT per
+// request, plus a window-cleanup DELETE) was ~50k rows read and ~29k rows
+// written per day -- a third of the entire D1 write budget -- to rate-limit
+// lookups that now cost a handful of row reads each (pool-IP short-circuit
+// of the ASN gate + PTR/host serve-stale windows). The trade: an abusive
+// client sprayed across many isolates gets limit x N. That's acceptable for
+// an abuse backstop whose original purpose (migration 0019: an enumeration
+// crawl rewriting cache rows) is structurally defused by the serve-stale
+// windows, and the real cap on per-IP work is now the caches themselves.
+const MEM_BUCKETS_MAX = 8192;
+const memBuckets = new Map<string, { count: number; expires: number }>();
+
+function memRateLimit(clientIP: string, limit: number, windowMs: number, now: number): boolean {
+	const window = Math.floor(now / windowMs);
+	const key = `${clientIP}|${window}`;
+	let bucket = memBuckets.get(key);
+	if (!bucket) {
+		if (memBuckets.size >= MEM_BUCKETS_MAX) {
+			// Drop expired buckets first; if that isn't enough (a flood of
+			// distinct client IPs within one window), drop oldest-inserted.
+			for (const [k, b] of memBuckets) {
+				if (b.expires <= now) memBuckets.delete(k);
+			}
+			for (const [k] of memBuckets) {
+				if (memBuckets.size < MEM_BUCKETS_MAX) break;
+				memBuckets.delete(k);
+			}
+		}
+		bucket = { count: 0, expires: (window + 1) * windowMs };
+		memBuckets.set(key, bucket);
+	}
+	if (bucket.count >= limit) return false;
+	bucket.count++;
+	return true;
+}
+
+// "probe" cleanup DELETEs are sampled: the DELETE ran on every request
+// purely to keep one client's stale window rows from lingering, but each
+// execution costs a row read + write. Sampled per-client cleanup (expected
+// once every ~33 requests per active client) plus a rare global sweep for
+// clients that never come back keeps the table bounded for ~1/30th of the
+// statement cost.
+const PROBE_CLEANUP_PROBABILITY = 1 / 33;
+const GLOBAL_CLEANUP_PROBABILITY = 1 / 2048;
+
 // checkRateLimit enforces a per-client-IP counter for expensive
-// client-triggered lookups -- see RateLimitKind. One row per
-// (kind, client_ip, window); window is the ISO UTC prefix of the bucket
-// start (minute or hour bucket, derived from windowMs, which must divide
-// evenly into 60s or 3600s so the 16-char prefix is unique per bucket),
-// and lazy pruning by lexicographic comparison keeps working. Returns true
-// if the request is allowed, false if over the limit; over-limit requests
-// don't increment, so a blocked flood costs two reads and zero writes.
-// There's a benign race between the SELECT and INSERT under concurrent
-// requests (two simultaneous clicks could both pass before either
-// increments) -- acceptable for a rate limit whose purpose is abuse
-// prevention, not exact metering.
+// client-triggered lookups -- see RateLimitKind. "query" counts in
+// per-isolate memory (see memBuckets); "probe" stays in D1 -- the probe
+// button drives a real synchronous probe against the China box, so its
+// limit is worth keeping accurate across isolates, and its volume (~1-2k
+// clicks/day) is far below the point where the D1 counter costs matter.
+// Over-limit requests don't increment, so a blocked flood costs two reads
+// and zero writes. There's a benign race under concurrent requests (two
+// simultaneous clicks could both pass before either increments) --
+// acceptable for a rate limit whose purpose is abuse prevention, not exact
+// metering.
 export async function checkRateLimit(
 	db: D1Database,
 	kind: RateLimitKind,
@@ -841,11 +938,21 @@ export async function checkRateLimit(
 	limit: number,
 	windowMs: number,
 ): Promise<boolean> {
-	const window = new Date(Math.floor(Date.now() / windowMs) * windowMs).toISOString().slice(0, 16); // 'YYYY-MM-DDTHH:MM' (UTC bucket start)
-	await db
-		.prepare(`DELETE FROM check_rate_limit WHERE kind = ? AND client_ip = ? AND window < ?`)
-		.bind(kind, clientIP, window)
-		.run();
+	const now = Date.now();
+	if (kind === "query") {
+		return memRateLimit(clientIP, limit, windowMs, now);
+	}
+	const window = new Date(Math.floor(now / windowMs) * windowMs).toISOString().slice(0, 16); // 'YYYY-MM-DDTHH:MM' (UTC bucket start)
+	const roll = Math.random();
+	if (roll < PROBE_CLEANUP_PROBABILITY) {
+		await db
+			.prepare(`DELETE FROM check_rate_limit WHERE kind = ? AND client_ip = ? AND window < ?`)
+			.bind(kind, clientIP, window)
+			.run();
+	} else if (roll < PROBE_CLEANUP_PROBABILITY + GLOBAL_CLEANUP_PROBABILITY) {
+		const cutoff = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16);
+		await db.prepare(`DELETE FROM check_rate_limit WHERE window < ?`).bind(cutoff).run();
+	}
 	const row = await db
 		.prepare(`SELECT count FROM check_rate_limit WHERE kind = ? AND client_ip = ? AND window = ?`)
 		.bind(kind, clientIP, window)

@@ -46,13 +46,21 @@ func TestFeedRecheckJobsStopsOnCancellation(t *testing.T) {
 }
 
 func TestRecheckFeederWaitsForRecheckInterval(t *testing.T) {
-	requests := make(chan time.Time, 2)
+	requests := make(chan time.Time, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("family"); got != "4" {
-			t.Errorf("family = %q, want 4", got)
-		}
 		requests <- time.Now()
-		_, _ = w.Write([]byte(`{"ips":[{"ip":"192.0.2.1","lastSeen":"2026-08-19 11:00:00","status":"Reachable"}]}`))
+		switch r.URL.Path {
+		case "/api/pool":
+			if got := r.URL.Query().Get("family"); got != "4" {
+				t.Errorf("family = %q, want 4", got)
+			}
+			_, _ = w.Write([]byte(`{"version":7,"ips":[{"ip":"192.0.2.1","lastSeen":"2026-08-19 11:00:00","status":"Reachable"}]}`))
+		case "/api/pool/changes":
+			// Empty delta: nothing changed, same revision back.
+			_, _ = w.Write([]byte(`{"version":7,"ips":[]}`))
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
 	}))
 	defer server.Close()
 
@@ -72,20 +80,28 @@ func TestRecheckFeederWaitsForRecheckInterval(t *testing.T) {
 	}()
 	go s.runRecheckFeeder(ctx, jobs, false)
 
-	first := <-requests
+	first := <-requests // initial full fetch
 	select {
-	case second := <-requests:
-		if elapsed := second.Sub(first); elapsed < recheckInterval {
-			t.Fatalf("pool refetched after %s, before recheck interval %s", elapsed, recheckInterval)
-		}
-	case <-time.After(recheckInterval + time.Second):
-		t.Fatal("pool was not refetched after recheck interval")
+	case <-requests: // a second cycle fetch (delta) arriving too early
+		t.Fatal("feeder polled again before the recheck interval elapsed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	second := <-requests
+	if elapsed := second.Sub(first); elapsed < recheckInterval {
+		t.Fatalf("feeder polled again after %s, before recheck interval %s", elapsed, recheckInterval)
 	}
 }
 
 func TestRecheckFamiliesRunIndependentCycles(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"ips":[{"ip":"192.0.2.1","lastSeen":"2026-08-20 03:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-20 03:00:00","status":"Reachable"}]}`))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/pool/changes":
+			_, _ = w.Write([]byte(`{"version":1,"ips":[]}`))
+		default:
+			// Full fetch: both families in one response -- the feeder must
+			// filter to its own family client-side.
+			_, _ = w.Write([]byte(`{"version":1,"ips":[{"ip":"192.0.2.1","lastSeen":"2026-08-20 03:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-20 03:00:00","status":"Reachable"}]}`))
+		}
 	}))
 	defer server.Close()
 
@@ -125,7 +141,7 @@ func TestRecheckFamiliesRunIndependentCycles(t *testing.T) {
 }
 
 func TestRecheckSuccessHeartbeatAndFailurePersistence(t *testing.T) {
-	s := New(Config{ScanMode: "SNI"})
+	s := New(Config{ScanMode: "SNI", SuccessInterval: 24*time.Hour + time.Second})
 	recent := ingest.PoolTarget{IP: "192.0.2.1", LastSeen: time.Now().UTC().Add(-time.Hour)}
 	s.recordRecheck(recent, recheck.Result{OK: true, RTTMs: 10})
 	if len(s.checks) != 0 {
@@ -165,8 +181,87 @@ func TestRecheckSuccessHeartbeatAndFailurePersistence(t *testing.T) {
 	}
 }
 
+func TestScanSuccessHeartbeatSuppressionOnTrackedIP(t *testing.T) {
+	s := New(Config{ScanMode: "SNI", SuccessInterval: 24*time.Hour + time.Second})
+	target := ingest.PoolTarget{IP: "192.0.2.1", LastSeen: time.Now().UTC().Add(-time.Hour)}
+	s.seedRecheckStates([]ingest.PoolTarget{target})
+
+	// Scan hit on a tracked, recently-successful IP: heartbeat-suppressed.
+	s.record(target.IP, recheck.Result{OK: true, RTTMs: 10})
+	if len(s.checks) != 0 {
+		t.Fatalf("suppressed scan success buffered %d checks, want 0", len(s.checks))
+	}
+
+	// Recovery after a failure always persists.
+	s.record(target.IP, recheck.Result{Reason: "ping"})
+	s.record(target.IP, recheck.Result{OK: true, RTTMs: 11})
+	if len(s.checks) != 2 || s.checks[0].OK || !s.checks[1].OK {
+		t.Fatalf("checks = %+v, want failure followed by persisted recovery", s.checks)
+	}
+
+	// A tracked IP whose last persisted success is outside the window persists.
+	old := ingest.PoolTarget{IP: "192.0.2.2", LastSeen: time.Now().UTC().Add(-25 * time.Hour)}
+	s.seedRecheckStates([]ingest.PoolTarget{old})
+	s.record(old.IP, recheck.Result{OK: true, RTTMs: 12})
+	if len(s.checks) != 3 || !s.checks[2].OK {
+		t.Fatalf("stale scan success checks = %+v, want persisted heartbeat", s.checks)
+	}
+
+	// Untracked discoveries always persist.
+	s.record("198.51.100.7", recheck.Result{OK: true, RTTMs: 13})
+	if len(s.checks) != 4 || !s.checks[3].OK {
+		t.Fatalf("untracked scan success checks = %+v, want persisted discovery", s.checks)
+	}
+}
+
+func TestApplyPoolChangesFiltersFamilyAndDropsUnreachable(t *testing.T) {
+	pool := map[string]time.Time{
+		"192.0.2.1":   time.Now(),
+		"2001:db8::1": time.Now(),
+	}
+	changes := ingest.PoolChanges{
+		Targets: []ingest.PoolTarget{
+			{IP: "192.0.2.2", LastSeen: time.Now()},
+			{IP: "2001:db8::2", LastSeen: time.Now()},
+		},
+		Removed: []string{"192.0.2.1", "2001:db8::9"}, // v4 removal + unknown v6
+	}
+
+	// IPv6 feeder: v4 rows are ignored, only the v6 add applies, and only
+	// the v6 removal is considered (2001:db8::9 isn't in the pool).
+	added, removed := applyPoolChanges(pool, changes, true)
+	if len(added) != 1 || added[0] != "2001:db8::2" {
+		t.Fatalf("added = %v, want [2001:db8::2]", added)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("removed = %v, want none", removed)
+	}
+	if _, ok := pool["2001:db8::2"]; !ok {
+		t.Fatal("2001:db8::2 not added to pool")
+	}
+
+	// Flipping 2001:db8::1 unreachable drops it from the v6 feeder's pool.
+	added, removed = applyPoolChanges(pool, ingest.PoolChanges{Removed: []string{"2001:db8::1"}}, true)
+	if len(added) != 0 || len(removed) != 1 || removed[0] != "2001:db8::1" {
+		t.Fatalf("added = %v removed = %v, want removal of 2001:db8::1", added, removed)
+	}
+	if _, ok := pool["2001:db8::1"]; ok {
+		t.Fatal("2001:db8::1 still in pool after unreachable delta")
+	}
+
+	// The IPv4 feeder sees the mirror image: 192.0.2.2 adds, 192.0.2.1 drops.
+	v4pool := map[string]time.Time{"192.0.2.1": time.Now()}
+	added, removed = applyPoolChanges(v4pool, changes, false)
+	if len(added) != 1 || added[0] != "192.0.2.2" {
+		t.Fatalf("added = %v, want [192.0.2.2]", added)
+	}
+	if len(removed) != 1 || removed[0] != "192.0.2.1" {
+		t.Fatalf("removed = %v, want [192.0.2.1]", removed)
+	}
+}
+
 func TestFailureReasonCarriesSourcePrefix(t *testing.T) {
-	s := New(Config{ScanMode: "SNI"})
+	s := New(Config{ScanMode: "SNI", SuccessInterval: 24*time.Hour + time.Second})
 	target := ingest.PoolTarget{IP: "192.0.2.9", LastSeen: time.Now().UTC().Add(-time.Hour)}
 
 	s.record(target.IP, recheck.Result{Reason: "ping", Detail: "scan probe"})

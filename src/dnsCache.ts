@@ -107,23 +107,54 @@ export function isGoogleASN(info: ASNInfo): boolean {
 
 // lookupGoogleASN resolves ip's announced prefix and AS, checking asn_cache
 // first so repeat lookups don't re-trigger a Cymru DNS round trip. Only
-// Google-ASN results are cached (mirrors Go's lookupASN exactly) -- a
+// Google-ASN results are cached in D1 (mirrors Go's lookupASN exactly) -- a
 // non-Google IP is looked up live every time, since the cache's only
 // purpose is this gate check and there's nothing worth remembering about
 // IPs that fail it.
+//
+// A per-isolate in-memory L1 fronts both outcomes. asn_cache's longest-
+// prefix-match query can't be served by an index seek (it walks ~138 index
+// rows per lookup -- ~1.7M rows read/day at query-page traffic), and repeat
+// visitors/crawlers hit the same IPs across requests; an L1 hit costs zero
+// D1 reads and zero Cymru round trips. Negative (non-Google or failed-
+// lookup) results are cached too, with a shorter TTL so a transient DoH
+// failure can't pin a wrong answer for long -- lookupASN's actual errors
+// still throw and are never cached.
+const ASN_L1_TTL_MS = 60 * 60 * 1000;
+const ASN_L1_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+const ASN_L1_MAX_ENTRIES = 4096;
+interface ASN_L1_Entry {
+	info: ASNInfo;
+	ok: boolean;
+	expires: number;
+}
+const asnL1 = new Map<string, ASN_L1_Entry>();
+
 export async function lookupGoogleASN(
 	db: D1Database,
 	ip: string,
 	timeoutMs: number,
 	dohUrl: string,
 ): Promise<{ info: ASNInfo; ok: boolean }> {
+	const now = Date.now();
+	const hit = asnL1.get(ip);
+	if (hit && hit.expires > now) {
+		return { info: hit.info, ok: hit.ok };
+	}
+
 	const cached = await getASN(db, ip);
 	if (cached) {
-		return { info: { asn: cached.asn, asName: cached.asName, prefix: cached.prefix, country: cached.country }, ok: cached.lookupOk };
+		const out = { info: { asn: cached.asn, asName: cached.asName, prefix: cached.prefix, country: cached.country }, ok: cached.lookupOk };
+		asnL1Set(ip, out, ASN_L1_TTL_MS, now);
+		return out;
 	}
 
 	const { info, ttlSeconds, ok } = await lookupASN(ip, timeoutMs, dohUrl);
-	if (!ok || !isGoogleASN(info)) return { info, ok };
+	if (!ok || !isGoogleASN(info)) {
+		const out = { info, ok };
+		asnL1Set(ip, out, ASN_L1_NEGATIVE_TTL_MS, now);
+		return out;
+	}
 
 	const entry: ASNCacheEntry = { ip, ...info, lookupOk: ok, ttlSeconds: clampTTL(ttlSeconds), checkedAt: new Date() };
 	try {
@@ -131,5 +162,20 @@ export async function lookupGoogleASN(
 	} catch (err) {
 		console.error(`asn: saveASN(${ip}):`, err);
 	}
-	return { info, ok };
+	const out = { info, ok };
+	asnL1Set(ip, out, ASN_L1_TTL_MS, now);
+	return out;
+}
+
+// asnL1Set stores a result in the L1 with simple FIFO eviction once the map
+// is full -- Map preserves insertion order, and LRU bookkeeping isn't worth
+// it for a cache whose only job is absorbing repeats between edge deploys.
+function asnL1Set(ip: string, value: { info: ASNInfo; ok: boolean }, ttlMs: number, now: number): void {
+	if (asnL1.size >= ASN_L1_MAX_ENTRIES) {
+		for (const key of asnL1.keys()) {
+			asnL1.delete(key);
+			if (asnL1.size < ASN_L1_MAX_ENTRIES) break;
+		}
+	}
+	asnL1.set(ip, { ...value, expires: now + ttlMs });
 }

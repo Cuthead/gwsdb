@@ -38,6 +38,7 @@ type Config struct {
 	FlushInterval      time.Duration      // maximum age before submitting accumulated checks
 	FlushSize          int                // submit early when this many checks are buffered
 	RecheckInterval    time.Duration      // delay between completed recheck cycles per address family
+	SuccessInterval    time.Duration      // minimum time between persisted success heartbeats per IP, across both scan hits and rechecks
 	PingConfig         recheck.PingConfig // VerifyPing gate settings (top-level config block)
 
 	// ProbeAddr is the address the on-demand probe HTTP server listens
@@ -93,7 +94,8 @@ type Scanner struct {
 	knownGoodFetchedAt time.Time
 
 	// Cumulative source counters for the periodic status log. Suppressed
-	// rechecks succeeded but were inside the 24-hour heartbeat window.
+	// successes (recheck or scan hit on a tracked IP) landed inside the
+	// SuccessInterval heartbeat window and were not persisted.
 	scanProbes        atomic.Int64
 	scanFound         atomic.Int64
 	recheckProbes     atomic.Int64
@@ -119,6 +121,17 @@ func New(cfg Config) *Scanner {
 	}
 	if cfg.RecheckInterval <= 0 {
 		cfg.RecheckInterval = 10 * time.Minute
+	}
+	// Success heartbeats: a pool row is rewritten (ip_checks insert +
+	// ip_pool upsert, ~6 rows written per IP) every time a success is
+	// persisted, so the heartbeat interval is the main lever on ingest
+	// write volume. 48h halves the per-IP write rate versus the old 24h
+	// while keeping "Last Reachable" on the home page fresh to within two
+	// days. The +1s mirrors the old recheckSuccessInterval: /api/pool
+	// formats lastSeen to whole seconds, and the extra second prevents
+	// persisting a heartbeat up to 999ms before the true boundary.
+	if cfg.SuccessInterval <= 0 {
+		cfg.SuccessInterval = 48*time.Hour + time.Second
 	}
 	return &Scanner{
 		cfg:           cfg,
@@ -290,13 +303,15 @@ func (s *Scanner) runWorker(ctx context.Context, ipv6 bool) {
 	}
 }
 
-// /api/pool formats lastSeen to whole seconds, so the extra second prevents
-// persisting a heartbeat up to 999ms before the true 24-hour boundary.
-const recheckSuccessInterval = 24*time.Hour + time.Second
-
-// record handles random scan results. Every scan result remains eligible for
-// FilterChecks; only repeat successful rechecks are heartbeat-suppressed.
-// Mixed (flapping) results are dropped entirely -- no check, no state update.
+// record handles random scan results. New discoveries (IPs the feeder has
+// never seeded) always persist, so a freshly reachable IP enters the pool
+// immediately. A scan hit on an IP the pool already tracks persists only
+// when the same SuccessInterval heartbeat window recheck successes use has
+// elapsed — the row rewrite (checks insert + pool upsert + revision churn)
+// is identical whether the success came from a recheck or a random rediscovery,
+// so random hits on known IPs were double-writing every recheck-verified IP
+// the scan ranges happened to land on. Mixed (flapping) results are dropped
+// entirely -- no check, no state update.
 func (s *Scanner) record(ip string, result recheck.Result) {
 	s.scanProbes.Add(1)
 	if result.Mixed {
@@ -308,10 +323,27 @@ func (s *Scanner) record(ip string, result recheck.Result) {
 	}
 	now := time.Now().UTC()
 	s.mu.Lock()
-	s.recordResultLocked(ip, result, true, now, "scan")
+	// Same suppression rule as recordRecheck: a tracked IP persists a
+	// success only outside the window anchored at its last persisted
+	// success (server lastSeen for seeded states), unless the last observed
+	// result was a failure -- a success after a failure is a recovery and
+	// always persists. Suppressed successes don't slide the anchor, so the
+	// next eligible hit still persists.
+	persist := true
 	state, tracked := s.recheckStates[ip]
+	if result.OK && tracked && state.lastOK && !state.lastSuccess.IsZero() && now.Sub(state.lastSuccess) < s.cfg.SuccessInterval {
+		persist = false
+		s.recheckSuppressed.Add(1)
+	}
+	s.recordResultLocked(ip, result, persist, now, "scan")
 	if result.OK {
-		s.recheckStates[ip] = recheckState{lastOK: true, lastSuccess: now, lastResultAt: now}
+		if persist {
+			s.recheckStates[ip] = recheckState{lastOK: true, lastSuccess: now, lastResultAt: now}
+		} else {
+			state.lastOK = true
+			state.lastResultAt = now
+			s.recheckStates[ip] = state
+		}
 	} else if tracked {
 		state.lastOK = false
 		state.lastResultAt = now
@@ -381,7 +413,7 @@ func (s *Scanner) mergeSubmittedStates(checks []store.IPCheck) {
 }
 
 // recordRecheck persists failures immediately and successful heartbeats only
-// when the server's last successful check is at least 24 hours old.
+// when the server's last successful check is at least SuccessInterval old.
 func (s *Scanner) recordRecheck(target ingest.PoolTarget, result recheck.Result) {
 	s.recheckProbes.Add(1)
 	if result.Mixed {
@@ -400,8 +432,9 @@ func (s *Scanner) recordRecheck(target ingest.PoolTarget, result recheck.Result)
 		state = recheckState{lastOK: true, lastSuccess: target.LastSeen, lastResultAt: target.LastSeen}
 	}
 	// Failures always persist. A success persists on recovery or once the
-	// latest locally/server-observed successful heartbeat reaches 24 hours.
-	persist := !result.OK || !state.lastOK || state.lastSuccess.IsZero() || now.Sub(state.lastSuccess) >= recheckSuccessInterval
+	// latest locally/server-observed successful heartbeat reaches the
+	// configured interval.
+	persist := !result.OK || !state.lastOK || state.lastSuccess.IsZero() || now.Sub(state.lastSuccess) >= s.cfg.SuccessInterval
 	if !persist {
 		s.recheckSuppressed.Add(1)
 	}
@@ -487,7 +520,7 @@ func (s *Scanner) runStatusLogger(ctx context.Context, interval time.Duration) {
 		if s.netMon.OK() {
 			net = "up"
 		}
-		log.Printf("scan: status: scan=%d probes/%d found, recheck=%d probes/%d found/%d suppressed, pool=%d, pending=%d, net=%s",
+		log.Printf("scan: status: scan=%d probes/%d found, recheck=%d probes/%d found, %d success heartbeats suppressed, pool=%d, pending=%d, net=%s",
 			s.scanProbes.Load(), s.scanFound.Load(),
 			s.recheckProbes.Load(), s.recheckFound.Load(), s.recheckSuppressed.Load(),
 			poolSize, pending, net)

@@ -59,7 +59,8 @@ func FetchKnownGood(ctx context.Context, apiBase, token string) (map[string]bool
 // 2s ping timeout per IP with no useful outcome (it's already marked
 // Unreachable in the pool, and re-probing it won't restore it).
 type poolResponse struct {
-	IPs []struct {
+	Version int64 `json:"version"`
+	IPs     []struct {
 		IP       string `json:"ip"`
 		LastSeen string `json:"lastSeen"` // "YYYY-MM-DD HH:MM:SS" or "-"
 		Status   string `json:"status"`   // "Reachable" / "Unreachable" / "-"
@@ -71,38 +72,30 @@ type PoolTarget struct {
 	LastSeen time.Time
 }
 
+// PoolVersioned is a full pool fetch plus the pool revision it was read at,
+// so the recheck feeder can switch to /api/pool/changes deltas on subsequent
+// cycles instead of re-downloading (and re-rendering server-side) the whole
+// pool every cycle.
+type PoolVersioned struct {
+	Version int64
+	Targets []PoolTarget
+}
+
 const poolTimeLayout = "2006-01-02 15:04:05"
 
-// FetchPool returns every currently-reachable IP of family 4 or 6 in the
-// tracked pool, sorted by lastSeen ascending (oldest first). No auth —
-// /api/pool is the same public endpoint the home page fetches. The response
-// is edge-cached keyed by poolVersion, so a fetch right after a flush sees
-// fresh data.
-func FetchPool(ctx context.Context, apiBase string, family int) ([]PoolTarget, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/pool?family=%d", apiBase, family), nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("GET /api/pool: %s: %s", resp.Status, body)
-	}
-	var out poolResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode /api/pool: %w", err)
-	}
-	reachable := make([]PoolTarget, 0, len(out.IPs))
-	for _, r := range out.IPs {
+func parsePoolTargets(rows []struct {
+	IP       string `json:"ip"`
+	LastSeen string `json:"lastSeen"`
+	Status   string `json:"status"`
+}) ([]PoolTarget, error) {
+	reachable := make([]PoolTarget, 0, len(rows))
+	for _, r := range rows {
 		if r.Status != "Reachable" {
 			continue
 		}
 		var lastSeen time.Time
 		if r.LastSeen != "-" {
+			var err error
 			lastSeen, err = time.ParseInLocation(poolTimeLayout, r.LastSeen, time.UTC)
 			if err != nil {
 				return nil, fmt.Errorf("parse lastSeen for %s: %w", r.IP, err)
@@ -110,10 +103,105 @@ func FetchPool(ctx context.Context, apiBase string, family int) ([]PoolTarget, e
 		}
 		reachable = append(reachable, PoolTarget{IP: r.IP, LastSeen: lastSeen})
 	}
-	sort.SliceStable(reachable, func(i, j int) bool {
-		return reachable[i].LastSeen.Before(reachable[j].LastSeen)
-	})
 	return reachable, nil
+}
+
+// FetchPool returns every currently-reachable IP of family 4 or 6 in the
+// tracked pool, sorted by lastSeen ascending (oldest first), along with the
+// pool revision the snapshot was read at. No auth — /api/pool is the same
+// public endpoint the home page fetches.
+func FetchPool(ctx context.Context, apiBase string, family int) (PoolVersioned, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/pool?family=%d", apiBase, family), nil)
+	if err != nil {
+		return PoolVersioned{}, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return PoolVersioned{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return PoolVersioned{}, fmt.Errorf("GET /api/pool: %s: %s", resp.Status, body)
+	}
+	var out poolResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return PoolVersioned{}, fmt.Errorf("decode /api/pool: %w", err)
+	}
+	targets, err := parsePoolTargets(out.IPs)
+	if err != nil {
+		return PoolVersioned{}, err
+	}
+	sort.SliceStable(targets, func(i, j int) bool {
+		return targets[i].LastSeen.Before(targets[j].LastSeen)
+	})
+	return PoolVersioned{Version: out.Version, Targets: targets}, nil
+}
+
+// PoolChanges is one /api/pool/changes delta: the pool rows whose revision
+// moved into (since, version]. Targets holds rows still Reachable (new,
+// re-added, or merely touched); Removed holds rows whose latest state is
+// not Reachable. Reset means the client's `since` cursor predates a pool
+// eviction (reset_version) and the whole snapshot must be replaced via a
+// full FetchPool.
+type PoolChanges struct {
+	Reset   bool
+	Version int64
+	Targets []PoolTarget
+	Removed []string
+}
+
+// FetchPoolChanges asks /api/pool/changes for rows changed after since.
+// Each feeder cycle costs a handful of row reads server-side, versus the
+// full-pool render (a ~24k-row scan + join) every /api/pool cycle used to
+// cost — the feeder is the single largest D1 reader otherwise. A 503
+// ("pool changed while loading" / "retry") is returned as an error; callers
+// simply retry on their next poll since their cursor never advanced.
+func FetchPoolChanges(ctx context.Context, apiBase string, since int64) (PoolChanges, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/pool/changes?since=%d", apiBase, since), nil)
+	if err != nil {
+		return PoolChanges{}, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return PoolChanges{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return PoolChanges{}, fmt.Errorf("GET /api/pool/changes: %s: %s", resp.Status, body)
+	}
+	var out struct {
+		Reset   bool  `json:"reset"`
+		Version int64 `json:"version"`
+		IPs     []struct {
+			IP       string `json:"ip"`
+			LastSeen string `json:"lastSeen"`
+			Status   string `json:"status"`
+		} `json:"ips"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return PoolChanges{}, fmt.Errorf("decode /api/pool/changes: %w", err)
+	}
+	if out.Reset {
+		return PoolChanges{Reset: true, Version: out.Version}, nil
+	}
+	changes := PoolChanges{Version: out.Version}
+	for _, r := range out.IPs {
+		if r.Status != "Reachable" {
+			changes.Removed = append(changes.Removed, r.IP)
+			continue
+		}
+		var lastSeen time.Time
+		if r.LastSeen != "-" {
+			lastSeen, err = time.ParseInLocation(poolTimeLayout, r.LastSeen, time.UTC)
+			if err != nil {
+				return PoolChanges{}, fmt.Errorf("parse lastSeen for %s: %w", r.IP, err)
+			}
+		}
+		changes.Targets = append(changes.Targets, PoolTarget{IP: r.IP, LastSeen: lastSeen})
+	}
+	return changes, nil
 }
 
 // submitPayload is the POST /ingest body -- just checks (no Scan row; the

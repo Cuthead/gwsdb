@@ -99,19 +99,67 @@ func TestFetchPoolReturnsSortedLastSeen(t *testing.T) {
 		if got := r.URL.Query().Get("family"); got != "6" {
 			t.Errorf("family = %q, want 6", got)
 		}
-		_, _ = w.Write([]byte(`{"ips":[{"ip":"2001:db8::2","lastSeen":"2026-08-20 12:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-19 12:00:00","status":"Reachable"},{"ip":"2001:db8::3","lastSeen":"2026-08-18 12:00:00","status":"Unreachable"}]}`))
+		_, _ = w.Write([]byte(`{"version":42,"ips":[{"ip":"2001:db8::2","lastSeen":"2026-08-20 12:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-19 12:00:00","status":"Reachable"},{"ip":"2001:db8::3","lastSeen":"2026-08-18 12:00:00","status":"Unreachable"}]}`))
 	}))
 	defer server.Close()
 
-	targets, err := FetchPool(context.Background(), server.URL, 6)
+	snapshot, err := FetchPool(context.Background(), server.URL, 6)
 	if err != nil {
 		t.Fatalf("FetchPool: %v", err)
 	}
+	if snapshot.Version != 42 {
+		t.Fatalf("version = %d, want 42", snapshot.Version)
+	}
+	targets := snapshot.Targets
 	if len(targets) != 2 || targets[0].IP != "2001:db8::1" || targets[1].IP != "2001:db8::2" {
 		t.Fatalf("targets = %+v", targets)
 	}
 	want := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	if !targets[0].LastSeen.Equal(want) {
 		t.Fatalf("lastSeen = %s, want %s", targets[0].LastSeen, want)
+	}
+}
+
+func TestFetchPoolChangesParsesDeltaAndReset(t *testing.T) {
+	var since atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch since.Add(1) {
+		case 1:
+			if got := r.URL.Query().Get("since"); got != "7" {
+				t.Errorf("since = %q, want 7", got)
+			}
+			_, _ = w.Write([]byte(`{"version":9,"ips":[{"ip":"2001:db8::1","lastSeen":"2026-08-20 12:00:00","status":"Reachable"},{"ip":"192.0.2.9","lastSeen":"2026-08-20 12:00:01","status":"Unreachable"},{"ip":"2001:db8::2","lastSeen":"-","status":"Reachable"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"reset":true,"version":12}`))
+		}
+	}))
+	defer server.Close()
+
+	changes, err := FetchPoolChanges(context.Background(), server.URL, 7)
+	if err != nil {
+		t.Fatalf("FetchPoolChanges: %v", err)
+	}
+	if changes.Reset {
+		t.Fatal("reset = true, want false")
+	}
+	if changes.Version != 9 {
+		t.Fatalf("version = %d, want 9", changes.Version)
+	}
+	if len(changes.Targets) != 2 || changes.Targets[0].IP != "2001:db8::1" || changes.Targets[1].IP != "2001:db8::2" {
+		t.Fatalf("targets = %+v", changes.Targets)
+	}
+	if !changes.Targets[1].LastSeen.IsZero() {
+		t.Fatalf("lastSeen = %s, want zero for %q", changes.Targets[1].LastSeen, "-")
+	}
+	if len(changes.Removed) != 1 || changes.Removed[0] != "192.0.2.9" {
+		t.Fatalf("removed = %+v", changes.Removed)
+	}
+
+	changes, err = FetchPoolChanges(context.Background(), server.URL, 9)
+	if err != nil {
+		t.Fatalf("FetchPoolChanges reset: %v", err)
+	}
+	if !changes.Reset || changes.Version != 12 || changes.Targets != nil || changes.Removed != nil {
+		t.Fatalf("changes = %+v, want reset at 12", changes)
 	}
 }

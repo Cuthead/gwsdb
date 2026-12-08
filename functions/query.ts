@@ -123,7 +123,7 @@ async function lookupHostnameQuery(db: D1Database, hostname: string, dohUrl: str
 	if (sibling) data.hostnameForms.push(await resolveHostnameForm(db, sibling, dohUrl));
 }
 
-async function lookupIPQuery(db: D1Database, ip: string, dohUrl: string, data: QueryData): Promise<void> {
+async function lookupIPQuery(db: D1Database, ip: string, dohUrl: string, data: QueryData, st: IPStatus | null): Promise<void> {
 	// A PTR lookup failure is non-fatal: it costs one row of the result,
 	// while the reachability overview/check history/reports below it are all
 	// independent of it. Large parts of Google's reverse space (notably the
@@ -151,7 +151,7 @@ async function lookupIPQuery(db: D1Database, ip: string, dohUrl: string, data: Q
 		data.country = loc.country;
 	}
 
-	const st = await ipStatusFor(db, ip);
+	if (st === null) st = await ipStatusFor(db, ip);
 	if (st) {
 		data.hasHistory = true;
 		data.firstSeen = formatTime(st.firstSeen);
@@ -400,23 +400,37 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		if (!(await underQueryRateLimit())) {
 			data.error = QUERY_RATE_LIMIT_MESSAGE;
 		} else {
-			// The ASN check is this page's gate, not a display field, so a failed
-			// lookup can't fail open (it would show scan history for arbitrary
-			// non-Google IPs) and shouldn't fail closed under the flat "not a
-			// Google ASN" message either -- that asserts something we didn't
-			// establish. Report the transient failure as itself instead.
-			let asn: { info: ASNInfo; ok: boolean } | null = null;
-			try {
-				asn = await lookupGoogleASN(context.env.DB, q, ASN_TIMEOUT_MS, dohUrl);
-			} catch (err) {
-				console.warn(`query: ASN lookup ${q}:`, err);
-				data.error = "Could not verify this IP's ASN right now (the lookup failed); please try again";
-			}
-			if (asn) {
-				if (!asn.ok || !isGoogleASN(asn.info)) {
-					data.error = "This IP does not belong to a Google ASN";
-				} else {
-					await lookupIPQuery(context.env.DB, q, dohUrl, data);
+			// Pool members skip the Cymru ASN gate: every ip_pool row is
+			// Google space by construction (discovered by probing gscan's
+			// curated Google CIDR ranges, or ASN-gated on-demand probes),
+			// and their PTR/history is already published on the home page.
+			// This turns the most common query-page visitor (following a
+			// home-page link, or a crawler enumerating the pool) from a
+			// ~138-row longest-prefix scan of asn_cache into a 1-row
+			// primary-key read. Non-pool IPs keep the full gate: the ASN
+			// check is this page's proof that arbitrary IPs aren't Google,
+			// so a failed lookup can't fail open (it would show scan
+			// history for arbitrary non-Google IPs) and shouldn't fail
+			// closed under the flat "not a Google ASN" message either --
+			// that asserts something we didn't establish. Report the
+			// transient failure as itself instead.
+			const st = await ipStatusFor(context.env.DB, q);
+			if (st) {
+				await lookupIPQuery(context.env.DB, q, dohUrl, data, st);
+			} else {
+				let asn: { info: ASNInfo; ok: boolean } | null = null;
+				try {
+					asn = await lookupGoogleASN(context.env.DB, q, ASN_TIMEOUT_MS, dohUrl);
+				} catch (err) {
+					console.warn(`query: ASN lookup ${q}:`, err);
+					data.error = "Could not verify this IP's ASN right now (the lookup failed); please try again";
+				}
+				if (asn) {
+					if (!asn.ok || !isGoogleASN(asn.info)) {
+						data.error = "This IP does not belong to a Google ASN";
+					} else {
+						await lookupIPQuery(context.env.DB, q, dohUrl, data, null);
+					}
 				}
 			}
 		}
