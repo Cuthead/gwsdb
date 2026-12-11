@@ -84,13 +84,17 @@ export interface LoadPoolOptions {
 // The scanner's known-good fetch (internal/scan/flush.go) refreshes well
 // inside this window while it runs, so it mostly covers scanner downtime;
 // crawler traffic then falls back to rebuilding on demand.
-const SNAPSHOT_MAX_AGE_MS = 60 * 60 * 1000;
+const SNAPSHOT_MAX_AGE_MS = 140 * 60 * 1000;
 
 // SNAPSHOT_REFRESH_MS is the (tighter) staleness bound the scanner's
 // known-good fetch uses to decide whether to rebuild the snapshot while
-// serving from it. Must stay below the scanner's fetch interval
-// (internal/scan/flush.go, 45m) so the fetch reliably refreshes it.
-const SNAPSHOT_REFRESH_MS = 40 * 60 * 1000;
+// serving from it. A rebuild now costs ~76k rows read (the pool grew, and
+// the ptr_cache join doubles the scan), so at the 45m fetch cadence a 40m
+// threshold meant 32 rebuilds/day = 2.4M rows read/day — over the read
+// budget alone. 130m refreshes every ~3rd fetch (~11/day, ~0.85M/day) and
+// crawler/nojs pages see at most ~2h-stale data; JS clients are unaffected
+// — their incremental sync reads live rows via /api/pool/changes.
+const SNAPSHOT_REFRESH_MS = 130 * 60 * 1000;
 
 // SNAPSHOT_CHUNK_BYTES targets ~60KB per chunk: comfortably under D1's
 // ~100KB SQL statement limit (chunk + JSON overhead + bound params) while
@@ -300,9 +304,14 @@ export async function snapshotKnownGoodIPs(db: D1Database): Promise<string[]> {
 	return rows.map((r) => r.ip);
 }
 
-export async function loadPoolChanges(db: D1Database, afterRevision: number, throughRevision: number): Promise<Pool> {
+export async function loadPoolChanges(
+	db: D1Database,
+	afterRevision: number,
+	throughRevision: number,
+	limit?: number,
+): Promise<Pool> {
 	const [known, stats] = await Promise.all([
-		listKnownIPsChanged(db, afterRevision, throughRevision),
+		listKnownIPsChanged(db, afterRevision, throughRevision, limit),
 		overview(db),
 	]);
 	return { ips: known.map(toIPRow), scanMode: stats.scanMode, stats, version: throughRevision, snapshot: false };

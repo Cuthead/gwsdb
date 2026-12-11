@@ -376,6 +376,15 @@ interface OverviewAggregates {
 	totalChecks: number;
 }
 
+// overview totals persist-failure backoff: when the write side is dead
+// (quota exhausted, D1 outage) the fire-and-forget UPDATE never lands,
+// totals_at stays stale, and every overview call would re-scan all of
+// ip_pool (~25k rows each, 32+/day = 0.8M reads burned while writes were
+// already blocked). After a persist failure, serve the stale persisted
+// totals without recomputing for this window instead.
+let overviewTotalsPersistFailedAt = 0;
+const OVERVIEW_PERSIST_BACKOFF_MS = 10 * 60 * 1000;
+
 async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggregates> {
 	interface RevisionRow {
 		version: number;
@@ -383,6 +392,7 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 		total_checks: number | null;
 		totals_at: string | null;
 	}
+	const backoffActive = Date.now() - overviewTotalsPersistFailedAt < OVERVIEW_PERSIST_BACKOFF_MS;
 	const row = await db
 		.prepare(`SELECT version, total_ips, total_checks, totals_at FROM pool_revision WHERE singleton = 1`)
 		.first<RevisionRow>();
@@ -390,7 +400,9 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 		row?.totals_at !== null &&
 		row?.totals_at !== undefined &&
 		Date.now() - new Date(row.totals_at).getTime() < OVERVIEW_TOTALS_TTL_MS;
-	if (row && fresh) {
+	// backoffActive also serves stale numbers: totals are display-only
+	// scoreboard values allowed to lag by design.
+	if (row && (fresh || backoffActive)) {
 		return { totalKnownIPs: row.total_ips ?? 0, totalChecks: row.total_checks ?? 0 };
 	}
 	const agg = await db
@@ -407,7 +419,10 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 		.prepare(`UPDATE pool_revision SET total_ips = ?, total_checks = ?, totals_at = ? WHERE singleton = 1`)
 		.bind(out.totalKnownIPs, out.totalChecks, toSQLiteDateTime(new Date()))
 		.run()
-		.catch((err: unknown) => console.error("overview: persist totals:", err));
+		.catch((err: unknown) => {
+			overviewTotalsPersistFailedAt = Date.now();
+			console.error("overview: persist totals:", err);
+		});
 	return out;
 }
 
@@ -504,17 +519,22 @@ export async function listKnownIPsChanged(
 	db: D1Database,
 	afterRevision: number,
 	throughRevision: number,
+	limit?: number,
 ): Promise<IPStatus[]> {
-	const { results } = await db
-		.prepare(
-			`SELECT ip_pool.ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_cache.ptr_hostname, '') AS ptr_hostname
-			 FROM ip_pool
-			 LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip
-			 WHERE revision > ? AND revision <= ?
-			 ORDER BY revision ASC, ip_pool.ip ASC`,
-		)
-		.bind(afterRevision, throughRevision)
-		.all<IPPoolRow>();
+	let q = `SELECT ip_pool.ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_cache.ptr_hostname, '') AS ptr_hostname
+			FROM ip_pool
+			LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip
+			WHERE revision > ? AND revision <= ?
+			ORDER BY revision ASC, ip_pool.ip ASC`;
+	// limit lets /api/pool/changes detect absurdly wide ranges (rollback
+	// aftereffects, eviction waves) cheaply: the caller sees the cap hit and
+	// answers reset instead of streaming a delta that costs a full-pool read.
+	const args: unknown[] = [afterRevision, throughRevision];
+	if (limit && limit > 0) {
+		q += ` LIMIT ?`;
+		args.push(limit);
+	}
+	const { results } = await db.prepare(q).bind(...args).all<IPPoolRow>();
 	return results.map(rowToIPStatus);
 }
 

@@ -3,6 +3,15 @@ import { loadPoolChanges } from "../../../src/pool";
 import { poolResetVersion, poolVersion } from "../../../src/store";
 import type { Env } from "../../../src/env";
 
+// Deltas wider than this are answered as a reset (client resnapshots from
+// pool_snapshot at ~100 reads) instead of streaming the matched rows: the
+// cap bounds a stale client's one-time cost at ~3k reads instead of a
+// full-pool scan when a rollback/eviction wave re-stamped every revision.
+// Legit deltas stay well under it — a whole day's touches are ~15-20k
+// spread over clients that sync daily, and even those are cheaper as a
+// resnapshot than as a streamed delta.
+const CHANGES_RESET_LIMIT = 3000;
+
 export const onRequestGet: PagesFunction<Env> = async (context) => {
 	const url = new URL(context.request.url);
 	const since = Number(url.searchParams.get("since"));
@@ -33,7 +42,16 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		return response;
 	}
 
-	const { ips, scanMode, stats } = await loadPoolChanges(context.env.DB, since, version);
+	const { ips, scanMode, stats } = await loadPoolChanges(context.env.DB, since, version, CHANGES_RESET_LIMIT);
+	// A delta this wide means a rollback/eviction wave re-stamped most of the
+	// pool's revisions above the client's cursor (D1 metrics showed ~19.5k
+	// rows read per call, 2.6M/day total, after a Time Travel restore).
+	// Resnapshotting from pool_snapshot costs the client ~100 reads instead
+	// of a full-pool delta; the response is the same reset the eviction path
+	// already uses.
+	if (ips.length >= CHANGES_RESET_LIMIT) {
+		return Response.json({ reset: true, version }, { headers: { "Cache-Control": "no-store" } });
+	}
 	// A writer may commit between the version read and payload queries. Do not
 	// cache mixed-version rows/stats; the client keeps its existing snapshot
 	// and retries on its next load.
