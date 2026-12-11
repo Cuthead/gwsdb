@@ -57,9 +57,13 @@ const insertCheckSQL = `INSERT INTO ip_checks (ip, ok, rtt_ms, reason, detail, c
 
 // FAILURE_DEDUP_WINDOW_MS is how long a pool row stays "recently failed"
 // after a recorded failure before another failure for the same IP records
-// again. 6h keeps a dead IP's failure timeline at ~4 rows/day instead of one
-// per recheck pass.
-const FAILURE_DEDUP_WINDOW_MS = 6 * 60 * 60 * 1000;
+// again. 24h keeps a dead IP's failure timeline at ~1 row/day instead of
+// one per recheck pass -- scan workers densely re-probe curated Google
+// ranges (most pool members are in them), so during a bad GFW stretch
+// already-dead members alone could write 4+ rows/day each at the old 6h
+// window and blow the free-tier write quota. Genuine ok->fail transitions
+// always record immediately regardless of this window.
+const FAILURE_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 // insertCheckRows writes rows in chunks of MAX_BATCH, each chunk atomic via
 // db.batch() but not atomic across chunks -- see the module comment.
@@ -234,7 +238,7 @@ export async function pruneCheckHistory(db: D1Database, ips: string[]): Promise<
 			.prepare(
 				`SELECT ip_pool.ip FROM ip_pool
 				 WHERE ip_pool.ip IN (${placeholders})
-					AND history_count >= ?
+					AND (history_count >= ? OR last_seen < datetime('now', '-90 days'))
 					AND NOT EXISTS (
 						SELECT 1 FROM ip_checks
 						WHERE ip_checks.ip = ip_pool.ip AND ip_checks.ok = 1
@@ -687,9 +691,12 @@ interface HostCacheRow {
 
 // HOST_SERVE_WINDOW_MS is getHost's equivalent of PTR_SERVE_WINDOW_MS -- see
 // that comment. Forward A/AAAA records for 1e100.net hostnames are stable, so
-// serving up to 24h stale keeps repeat /query hostname lookups at one row
-// read instead of a live DoH refill + host_cache write each.
-const HOST_SERVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+// serving up to 7d stale keeps repeat /query hostname lookups at one row
+// read instead of a live DoH refill + host_cache write each. At 24h the
+// refill+rewrite still ran ~6k/day under bot traffic (each rewrite is a
+// row write for data that almost never changed); 7d amortizes that ~7x
+// with nothing displayed going meaningfully stale.
+const HOST_SERVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 // getHost returns a cached forward A/AAAA lookup for hostname if present and
 // not older than the serve window above.

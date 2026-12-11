@@ -86,6 +86,12 @@ export interface LoadPoolOptions {
 // crawler traffic then falls back to rebuilding on demand.
 const SNAPSHOT_MAX_AGE_MS = 60 * 60 * 1000;
 
+// SNAPSHOT_REFRESH_MS is the (tighter) staleness bound the scanner's
+// known-good fetch uses to decide whether to rebuild the snapshot while
+// serving from it. Must stay below the scanner's fetch interval
+// (internal/scan/flush.go, 45m) so the fetch reliably refreshes it.
+const SNAPSHOT_REFRESH_MS = 40 * 60 * 1000;
+
 // SNAPSHOT_CHUNK_BYTES targets ~60KB per chunk: comfortably under D1's
 // ~100KB SQL statement limit (chunk + JSON overhead + bound params) while
 // keeping a ~24k-row payload at ~85 chunks, so a serve reads ~85 rows and
@@ -281,12 +287,15 @@ export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Prom
 
 // snapshotKnownGoodIPs returns every tracked IP for the scanner's
 // failure-filter (GET /ingest), serving from the snapshot when possible.
-// When the snapshot is stale it pays the same live full read the old
-// `SELECT ip FROM ip_pool` did -- and refreshes the snapshot with it, so
-// the hourly fetch doubles as the render cache's background refresher.
+// The snapshot is *rebuilt* whenever it's older than SNAPSHOT_REFRESH_MS --
+// deliberately below the scanner's 45m fetch cadence, so this hourly-ish
+// fetch doubles as the render cache's background refresher. (Serving it
+// passively up to SNAPSHOT_MAX_AGE never refreshed anything: with fetches
+// at 45m and max age 60m, every fetch found it "still fresh", and crawler
+// requests ended up paying ~130 full rebuilds/day instead.)
 export async function snapshotKnownGoodIPs(db: D1Database): Promise<string[]> {
 	const snapshot = await loadPoolSnapshot(db);
-	if (snapshot && snapshot.usable) return snapshot.rows.map((r) => r.ip);
+	if (snapshot && snapshot.ageMs < SNAPSHOT_REFRESH_MS) return snapshot.rows.map((r) => r.ip);
 	const { rows } = await rebuildPoolSnapshot(db);
 	return rows.map((r) => r.ip);
 }

@@ -52,7 +52,16 @@ func FilterChecks(results []store.ScanResult, checks []store.IPCheck, knownGood 
 		out = append(out, store.IPCheck{IP: r.IP, OK: true, RTTMs: r.RTTMs, Reason: reasonByIP[r.IP], Detail: detailByIP[r.IP], CheckedAt: ts})
 	}
 
-	for _, c := range checks {
+	// lastFail tracks the newest failure row's index per IP for the
+	// one-failure-per-IP-per-window coalesce below.
+	lastFail := make(map[string]int, len(checks))
+	for idx, c := range checks {
+		if !c.OK {
+			lastFail[c.IP] = idx
+		}
+	}
+
+	for idx, c := range checks {
 		checkedAt := c.CheckedAt
 		if checkedAt.IsZero() {
 			checkedAt = now
@@ -73,6 +82,17 @@ func FilterChecks(results []store.ScanResult, checks []store.IPCheck, knownGood 
 		// an IP that succeeds earlier in this same log and fails later
 		// still counts as known-good for that later failure.
 		if !recorded[c.IP] && !knownGood[c.IP] {
+			continue
+		}
+		// One failure row per IP per submission window (the newest): scan
+		// workers probe curated Google ranges densely, so a dead pool IP can
+		// be hit several times within one 10s flush, and the server-side
+		// gate can't dedupe them (ip_pool.last_checked_at only advances
+		// after the whole batch commits) -- without this, each duplicate
+		// costs an ip_checks row + its index writes for zero extra
+		// information. A success and a failure for the same IP in one
+		// window both survive (that's a real state transition).
+		if lastFail[c.IP] != idx {
 			continue
 		}
 		out = append(out, store.IPCheck{IP: c.IP, OK: false, Reason: c.Reason, Detail: c.Detail, CheckedAt: checkedAt})
