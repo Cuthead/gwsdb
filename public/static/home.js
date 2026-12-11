@@ -418,7 +418,7 @@ import { decodeBest, countryCode } from './geo.js';
 		try { localStorage.removeItem(OLD_CACHE_KEY); } catch (e) {}
 	}
 
-	function writeFullCache(db, data) {
+	function writeFullCache(db, data, force) {
 		return new Promise(function (resolve, reject) {
 			var tx = db.transaction([ROW_STORE, META_STORE], 'readwrite');
 			var rows = tx.objectStore(ROW_STORE);
@@ -426,7 +426,13 @@ import { decodeBest, countryCode } from './geo.js';
 			var currentRequest = metas.get(META_KEY);
 			currentRequest.onsuccess = function () {
 				var current = currentRequest.result;
-				if (current && current.version > data.version) return;
+				// The version guard protects a newer local snapshot from a
+				// racing older full fetch. force (set on the /changes reset
+				// path) overrides it: reset means the server invalidated this
+				// snapshot, and after a server-side rollback (D1 Time Travel)
+				// the authoritative version is *lower* than the cached one —
+				// without the override every client stayed wedged forever.
+				if (!force && current && current.version > data.version) return;
 				rows.clear();
 				(data.ips || []).forEach(function (row) { rows.put(row); });
 				metas.put(metadata(data), META_KEY);
@@ -469,16 +475,18 @@ import { decodeBest, countryCode } from './geo.js';
 		});
 	}
 
-	function fetchFull(db) {
+	function fetchFull(db, force) {
 		return fetchJSON('/api/pool').then(function (data) {
-			return writeFullCache(db, data).then(function () { return readCache(db); });
+			return writeFullCache(db, data, force).then(function () { return readCache(db); });
 		});
 	}
 
 	function syncCache(db, cache) {
-		if (!cache) return fetchFull(db);
+		if (!cache) return fetchFull(db, false);
 		return fetchJSON('/api/pool/changes?since=' + encodeURIComponent(cache.version)).then(function (data) {
-			if (data.reset) return fetchFull(db);
+			// reset: the server invalidated this snapshot (eviction wave, or a
+			// D1 Time Travel rollback) — resnapshot unconditionally.
+			if (data.reset) return fetchFull(db, true);
 			if (data.version === cache.version) return cache;
 			return applyChanges(db, data).then(function () { return readCache(db); });
 		});

@@ -87,6 +87,8 @@ The home page never renders the IP list server-side for JS-capable visitors, sin
 
 ## Gotchas
 
+- Recovering from a server-side DB rollback (D1 Time Travel): the pool `version` counter moves *backward*, so every IndexedDB client's cursor sits above the server's version. Un-stick them without a deploy by running `UPDATE pool_revision SET version = version + 100000`, then `SET reset_version = version`, then `DELETE FROM pool_snapshot` (the snapshot must rebuild at the new version — a served snapshot carrying the old, lower version fails home.js's client-side version guard and clients loop). `/api/pool/changes` already answers `since > version` with `reset:true`, and home.js's reset path (`fetchFull(db, true)`) bypasses the guard for exactly this case.
+
 - `internal/ingest/filter.go`'s `FilterChecks` and D1's `ip_pool`/`ip_checks` gating logic in `src/store.ts` must stay in sync — the Go side pre-filters before submission, the TS side is the final gate on write.
 - `listKnownIPsSortColumns`-equivalent in `src/store.ts`'s `listKnownIPs` whitelists sortable columns because `sortBy` comes straight from a query param — never interpolate caller-controlled strings into SQL directly; extend the whitelist map instead.
 - The query page's on-demand probe button and its status text are Chinese (`functions/query.ts`'s probeCell + `public/static/query.js`); the rest of the UI is English — this is intentional per-page, not a bug, per the i18n commit history.
