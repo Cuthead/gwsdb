@@ -20,7 +20,7 @@
 // free tier's 10ms/invocation limit 100+ times/day once the pool grew
 // past ~20k rows; concatenation keeps a serve at ~2-5ms.
 import { formatTime } from "../../src/html";
-import { loadPool, poolSnapshotPayload } from "../../src/pool";
+import { countIPRows, loadPool, poolSnapshotPayload, rebuildPoolSnapshot } from "../../src/pool";
 import { overview, poolVersion } from "../../src/store";
 import type { Env } from "../../src/env";
 
@@ -55,23 +55,27 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	}
 
 	if (family === undefined) {
-		const snap = await poolSnapshotPayload(context.env.DB);
-		if (snap && snap.usable) {
-			const stats = await overview(context.env.DB);
-			const body = `{"version":${snap.version},"ips":${snap.ipsJSON},"count":${snap.count},"scanMode":${JSON.stringify(
-				stats.scanMode,
-			)},"totalKnownIPs":${stats.totalKnownIPs},"totalChecks":${stats.totalChecks},"lastCheckAt":${JSON.stringify(
-				formatTime(stats.lastCheckAt),
-			)}}`;
-			const response = new Response(body, {
-				headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=86400" },
-			});
-			context.waitUntil(cache.put(cacheKey, response.clone()));
-			response.headers.set("Cache-Control", "no-store");
-			return response;
+		// Zero-parse serve. A stale/missing snapshot is rebuilt here too:
+		// rebuildPoolSnapshot serializes D1-side (listKnownIPsJSON) and
+		// writes the chunks by string slicing, so both the write and this
+		// response stay under the CPU wall -- no parse anywhere.
+		let snap = await poolSnapshotPayload(context.env.DB);
+		if (!snap || !snap.usable) {
+			const built = await rebuildPoolSnapshot(context.env.DB);
+			snap = { version: built.version, ageMs: 0, usable: true, ipsJSON: built.ipsJSON, count: countIPRows(built.ipsJSON) };
 		}
-		// No usable snapshot -- fall through to the parse path, which also
-		// rebuilds one.
+		const stats = await overview(context.env.DB);
+		const body = `{"version":${snap.version},"ips":${snap.ipsJSON},"count":${snap.count},"scanMode":${JSON.stringify(
+			stats.scanMode,
+		)},"totalKnownIPs":${stats.totalKnownIPs},"totalChecks":${stats.totalChecks},"lastCheckAt":${JSON.stringify(
+			formatTime(stats.lastCheckAt),
+		)}}`;
+		const response = new Response(body, {
+			headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=86400" },
+		});
+		context.waitUntil(cache.put(cacheKey, response.clone()));
+		response.headers.set("Cache-Control", "no-store");
+		return response;
 	}
 
 	const { ips, scanMode, stats, version: rowsVersion, snapshot } = await loadPool(context.env.DB, { family });

@@ -481,6 +481,45 @@ export interface ListKnownIPsOptions {
 	limit?: number;
 }
 
+// listKnownIPsJSON returns the full pool in the snapshot's serialized row
+// shape (an IPRow-per-element JSON array, ordered last_seen DESC) as ONE
+// text value, built entirely D1-side via json_group_array. The Workers
+// runtime never parses or re-serializes it: a rebuild's worker CPU drops
+// from ~80ms (D1 response parse + toIPRow map + JSON.stringify of 25k
+// rows, past the free tier's 10ms/invocation wall, so CPU-killed retries
+// were the only path to a completed snapshot) to a few ms of string
+// slicing. SQLite's own CPU is not metered under the Workers limit.
+//
+// The ordered subquery feeds json_group_array in last_seen DESC order; the
+// LIMIT -1 forces materialization so the ORDER BY is honored rather than
+// flattened away. ptrList is rebuilt from the "; "-joined ptr_hostname
+// column; DNS names cannot contain quotes or backslashes, and both are
+// stripped defensively anyway (json() would reject the array otherwise).
+export async function listKnownIPsJSON(db: D1Database): Promise<string> {
+	const row = await db
+		.prepare(
+			`SELECT json_group_array(json_object(
+				'ip', ip,
+				'revision', revision,
+				'ptrList', json(CASE WHEN COALESCE(ptr_hostname, '') = '' THEN '[]'
+					ELSE '["' || REPLACE(REPLACE(REPLACE(COALESCE(ptr_hostname, ''), '\\', ''), '"', ''), '; ', '","') || '"]' END),
+				'status', CASE WHEN last_check_ok IS NULL THEN '-' WHEN last_check_ok = 1 THEN 'Reachable' ELSE 'Unreachable' END,
+				'firstSeen', CASE WHEN first_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', first_seen) END,
+				'lastSeen', CASE WHEN last_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', last_seen) END,
+				'lastRttMs', COALESCE(last_rtt_ms, 0)
+			)) AS payload
+			FROM (
+				SELECT ip_pool.ip, revision, last_check_ok, first_seen, last_seen, last_rtt_ms, ptr_cache.ptr_hostname
+				FROM ip_pool
+				LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip
+				ORDER BY last_seen DESC
+				LIMIT -1 OFFSET 0
+			)`,
+		)
+		.first<{ payload: string }>();
+	return row?.payload ?? "[]";
+}
+
 // listKnownIPs returns IPs from the tracked pool (ip_pool), along with each
 // IP's cached PTR hostname(s) (empty if never resolved).
 export async function listKnownIPs(db: D1Database, opts: ListKnownIPsOptions): Promise<IPStatus[]> {
