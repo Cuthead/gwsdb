@@ -13,7 +13,6 @@
 // whichever caller finds it missing or older than SNAPSHOT_MAX_AGE -- the
 // scanner's hourly-ish GET /ingest doubles as the background refresher,
 // so crawler traffic almost always finds a warm snapshot.
-import { countryCode, decodeBest } from "./geo";
 import { formatTime } from "./html";
 import { listKnownIPs, listKnownIPsChanged, overview, poolVersion } from "./store";
 import type { IPStatus, Stats } from "./types";
@@ -22,8 +21,13 @@ export interface IPRow {
 	ip: string;
 	revision: number;
 	ptrList: string[];
-	country: string;
-	countryCode: string;
+	// country/countryCode are NOT stored in the snapshot or shipped to the
+	// browser (home.js decodes them client-side from ptrList -- see geo.js);
+	// the crawler/nojs render (functions/index.ts) decodes them server-side
+	// for the rows it actually renders. Optional here so both shapes share
+	// one type.
+	country?: string;
+	countryCode?: string;
 	status: string; // "Reachable" / "Unreachable" / "-"
 	firstSeen: string;
 	lastSeen: string;
@@ -36,19 +40,10 @@ function statusFor(st: IPStatus): string {
 }
 
 function toIPRow(st: IPStatus): IPRow {
-	let country = "";
-	let code = "";
-	if (st.ptrHostname.length > 0) {
-		const loc = decodeBest(st.ptrHostname);
-		country = loc.country;
-		code = countryCode(loc.country);
-	}
 	return {
 		ip: st.ip,
 		revision: st.revision,
 		ptrList: st.ptrHostname,
-		country,
-		countryCode: code,
 		status: statusFor(st),
 		firstSeen: formatTime(st.firstSeen),
 		lastSeen: formatTime(st.lastSeen),
@@ -76,6 +71,11 @@ export interface LoadPoolOptions {
 	sortBy?: string;
 	sortDesc?: boolean; // defaults to true, matching the pre-existing default
 	family?: number; // 4 or 6 restricts to that address family; anything else is both
+	// limit stops assembling rows after the N most recently reachable --
+	// keeps a capped render's parse CPU proportional to the cap, not the
+	// pool. Applies before the family filter, so a family view shows its
+	// members among the top N overall.
+	limit?: number;
 }
 
 // --- Snapshot storage -------------------------------------------------------
@@ -125,8 +125,12 @@ let refreshInFlight: Promise<void> | null = null;
 // loadPoolSnapshot assembles the current pool_snapshot payload. Returns
 // null when the table is empty -- or missing entirely (migration 0021 not
 // applied yet) or otherwise unreadable -- so callers fall back to the
-// pre-snapshot live-query behavior instead of erroring.
-async function loadPoolSnapshot(db: D1Database): Promise<PoolSnapshot | null> {
+// pre-snapshot live-query behavior instead of erroring. limit, when set,
+// stops parsing after that many rows -- the chunks are stored in the
+// snapshot's natural order (last_seen DESC), so this yields the most
+// recently reachable N rows and keeps a capped render's JSON.parse CPU
+// proportional to the cap instead of the whole pool.
+async function loadPoolSnapshot(db: D1Database, limit?: number): Promise<PoolSnapshot | null> {
 	let results: SnapshotChunkRow[];
 	try {
 		({ results } = await db
@@ -143,11 +147,55 @@ async function loadPoolSnapshot(db: D1Database): Promise<PoolSnapshot | null> {
 	const parts = results.filter((r) => r.version === maxVersion);
 
 	const rows: IPRow[] = [];
-	for (const p of parts) {
-		for (const row of JSON.parse(p.payload) as IPRow[]) rows.push(row);
+	outer: for (const p of parts) {
+		for (const row of JSON.parse(p.payload) as IPRow[]) {
+			rows.push(row);
+			if (limit && rows.length >= limit) break outer;
+		}
 	}
 	const ageMs = Date.now() - new Date(parts[0]!.generated_at).getTime();
 	return { version: maxVersion, ageMs, rows, usable: ageMs < SNAPSHOT_MAX_AGE_MS };
+}
+
+// poolSnapshotPayload is the zero-parse serve path for /api/pool: the
+// chunks are already-serialized JSON arrays in exactly the response's row
+// shape, so the ips body is assembled by string concatenation and the row
+// count by scanning for the (always-first) "ip": key. Parsing + re-
+// stringifying 25k rows (~4.5MB) cost 40-80ms of Worker CPU and blew the
+// free tier's 10ms/invocation limit on every full fetch (100+ CPU-limit
+// hits/day during a reset wave); this keeps a serve at ~2-5ms.
+export interface PoolSnapshotPayload {
+	version: number;
+	usable: boolean;
+	ipsJSON: string;
+	count: number;
+}
+
+export async function poolSnapshotPayload(db: D1Database): Promise<PoolSnapshotPayload | null> {
+	let results: SnapshotChunkRow[];
+	try {
+		({ results } = await db
+			.prepare(`SELECT id, version, generated_at, payload FROM pool_snapshot ORDER BY id`)
+			.all<SnapshotChunkRow>());
+	} catch (err) {
+		console.error("pool: snapshot read failed:", err);
+		return null;
+	}
+	if (results.length === 0) return null;
+
+	let maxVersion = results[0]!.version;
+	for (const r of results) if (r.version > maxVersion) maxVersion = r.version;
+	const parts = results.filter((r) => r.version === maxVersion);
+
+	const inner: string[] = [];
+	for (const p of parts) inner.push(p.payload.slice(1, -1));
+	const ipsJSON = `[${inner.join(",")}]`;
+
+	let count = 0;
+	for (let pos = ipsJSON.indexOf('"ip":'); pos !== -1; pos = ipsJSON.indexOf('"ip":', pos + 5)) count++;
+
+	const ageMs = Date.now() - new Date(parts[0]!.generated_at).getTime();
+	return { version: maxVersion, usable: ageMs < SNAPSHOT_MAX_AGE_MS, ipsJSON, count };
 }
 
 // refreshPoolSnapshot rebuilds the snapshot from already-rendered rows at
@@ -230,7 +278,9 @@ const statusRank: Record<string, number> = { "-": 0, Unreachable: 1, Reachable: 
 // matching the old SQL's `, last_seen DESC` secondary sort. The snapshot's
 // natural order (last_seen DESC) needs no re-sort. lastSeen/firstSeen are
 // "YYYY-MM-DD HH:MM:SS" strings, so lexicographic order is chronological.
-function sortIPRows(ips: IPRow[], sortBy: string | undefined, sortDesc: boolean): IPRow[] {
+// Exported for functions/index.ts, which enriches rows with country
+// server-side before sorting the (capped) rows it renders.
+export function sortIPRows(ips: IPRow[], sortBy: string | undefined, sortDesc: boolean): IPRow[] {
 	if (!sortBy || !sortKeys.has(sortBy)) return ips;
 	const out = ips.slice();
 	out.sort((a, b) => {
@@ -273,7 +323,7 @@ function sortIPRows(ips: IPRow[], sortBy: string | undefined, sortDesc: boolean)
 
 export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Promise<Pool> {
 	const sortDesc = opts.sortDesc ?? true;
-	const snapshot = await loadPoolSnapshot(db);
+	const snapshot = await loadPoolSnapshot(db, opts.limit);
 	const [stats, pool] = await Promise.all([
 		overview(db),
 		snapshot && snapshot.usable
@@ -281,7 +331,11 @@ export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Prom
 			: rebuildPoolSnapshot(db).then((r) => ({ ...r, snapshot: false as const })),
 	]);
 
-	let ips = pool.rows;
+	let ips: IPRow[] = pool.rows;
+	// The rebuild path ignores loadPoolSnapshot's limit (it assembles from a
+	// live query), so apply the cap here too -- rebuild rows come back in the
+	// same natural order (last_seen DESC).
+	if (opts.limit && !pool.snapshot) ips = ips.slice(0, opts.limit);
 	if (opts.family === 4) ips = ips.filter((r) => !r.ip.includes(":"));
 	else if (opts.family === 6) ips = ips.filter((r) => r.ip.includes(":"));
 	ips = sortIPRows(ips, opts.sortBy, sortDesc);

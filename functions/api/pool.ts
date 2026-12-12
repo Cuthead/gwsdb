@@ -11,9 +11,17 @@
 // (so a first-visit client's delta cursor matches its rows exactly), or
 // the live version read before a rebuild and re-checked after (503 on
 // movement, same protocol as before).
+//
+// Unfiltered requests (home.js's first-visit fetch and the scanner's full
+// fetches) take a zero-parse fast path: the snapshot chunks are already
+// serialized JSON in exactly the response's row shape, so the body is
+// assembled by string concatenation. Parsing 25k rows (~4.5MB) and
+// re-stringifying them cost 40-80ms of Worker CPU per serve and blew the
+// free tier's 10ms/invocation limit 100+ times/day once the pool grew
+// past ~20k rows; concatenation keeps a serve at ~2-5ms.
 import { formatTime } from "../../src/html";
-import { loadPool } from "../../src/pool";
-import { poolVersion } from "../../src/store";
+import { loadPool, poolSnapshotPayload } from "../../src/pool";
+import { overview, poolVersion } from "../../src/store";
 import type { Env } from "../../src/env";
 
 // The entry version is baked into the cache key (not just the response
@@ -46,18 +54,37 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		return resp;
 	}
 
+	if (family === undefined) {
+		const snap = await poolSnapshotPayload(context.env.DB);
+		if (snap && snap.usable) {
+			const stats = await overview(context.env.DB);
+			const body = `{"version":${snap.version},"ips":${snap.ipsJSON},"count":${snap.count},"scanMode":${JSON.stringify(
+				stats.scanMode,
+			)},"totalKnownIPs":${stats.totalKnownIPs},"totalChecks":${stats.totalChecks},"lastCheckAt":${JSON.stringify(
+				formatTime(stats.lastCheckAt),
+			)}}`;
+			const response = new Response(body, {
+				headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=86400" },
+			});
+			context.waitUntil(cache.put(cacheKey, response.clone()));
+			response.headers.set("Cache-Control", "no-store");
+			return response;
+		}
+		// No usable snapshot -- fall through to the parse path, which also
+		// rebuilds one.
+	}
+
 	const { ips, scanMode, stats, version: rowsVersion, snapshot } = await loadPool(context.env.DB, { family });
 	if (!snapshot && (await poolVersion(context.env.DB)) !== version) {
 		return Response.json({ error: "pool changed while loading" }, { status: 503, headers: { "Cache-Control": "no-store" } });
 	}
 
-	// country/countryCode are dropped here -- the browser decodes ptrList
-	// itself (see public/static/home.js + geo.js), so shipping the
-	// server's precomputed copy would just be redundant bytes. The
-	// server-rendered crawler path (functions/index.ts) still uses the
-	// full IPRow with country attached, since it has no client-side JS
-	// to decode with.
-	const apiIPs = ips.map(({ country: _country, countryCode: _countryCode, ...rest }) => rest);
+	// Snapshot rows no longer carry country/countryCode (home.js decodes
+	// them client-side from ptrList -- see geo.js -- so shipping the
+	// server's precomputed copy was just redundant bytes); this is the
+	// exact shape the fast path concatenates, keeping both paths
+	// byte-identical.
+	const apiIPs = ips;
 
 	const body = {
 		version: snapshot ? rowsVersion : version,

@@ -96,10 +96,12 @@ func TestSubmitRetainsPruneCandidatesOnTruncatedSuccess(t *testing.T) {
 
 func TestFetchPoolReturnsSortedLastSeen(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("family"); got != "6" {
-			t.Errorf("family = %q, want 6", got)
+		// The request must be unfiltered so it takes the Workers' zero-parse
+		// fast path; the family split happens client-side in Go.
+		if got := r.URL.Query().Get("family"); got != "" {
+			t.Errorf("family = %q, want %q (unfiltered)", got, "")
 		}
-		_, _ = w.Write([]byte(`{"version":42,"ips":[{"ip":"2001:db8::2","lastSeen":"2026-08-20 12:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-19 12:00:00","status":"Reachable"},{"ip":"2001:db8::3","lastSeen":"2026-08-18 12:00:00","status":"Unreachable"}]}`))
+		_, _ = w.Write([]byte(`{"version":42,"ips":[{"ip":"2001:db8::2","lastSeen":"2026-08-20 12:00:00","status":"Reachable"},{"ip":"192.0.2.9","lastSeen":"2026-08-21 12:00:00","status":"Reachable"},{"ip":"2001:db8::1","lastSeen":"2026-08-19 12:00:00","status":"Reachable"},{"ip":"2001:db8::3","lastSeen":"2026-08-18 12:00:00","status":"Unreachable"}]}`))
 	}))
 	defer server.Close()
 

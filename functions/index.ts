@@ -8,10 +8,20 @@
 //     server-rendered table instead, so a one-shot fetcher or an archived
 //     snapshot never sees an empty shell.
 import { buildInfoFromEnv, escapeHTML, formatTime, isCrawlerUA, pageShell } from "../src/html";
-import { loadPool, type IPRow } from "../src/pool";
+import { countryCode, decodeBest } from "../src/geo";
+import { loadPool, sortIPRows, type IPRow } from "../src/pool";
 import { poolVersion } from "../src/store";
 import type { Env } from "../src/env";
 import type { Stats } from "../src/types";
+
+// CRAWLER_TABLE_CAP bounds the server-rendered table to the most recently
+// reachable N IPs. Rendering all ~25k rows (parse 4.5MB of snapshot chunks +
+// build 25k rows of HTML) cost 40-80ms of Worker CPU -- past the free tier's
+// 10ms/invocation limit, so every crawler/nojs hit died as a script
+// exception once the pool grew. The cap keeps parse+decode+sort+render
+// proportional to N; the note under the table points at /api/pool for the
+// full dataset. Family views show their members among the top N overall.
+const CRAWLER_TABLE_CAP = 2000;
 
 // sortColumns whitelists the nojs table's ?sort= values -- dbKey is what's
 // passed through to loadPool (a listKnownIPs SQL column, or the literal
@@ -60,10 +70,12 @@ function ptrCellHTML(ptrList: string[]): string {
 }
 
 function countryCellHTML(row: IPRow): string {
-	const img = row.countryCode
-		? `<img src="/static/flags/${encodeURIComponent(row.countryCode)}.gif" alt="${escapeHTML(row.countryCode)}" title="${escapeHTML(row.country)}" height="11"> `
+	const country = row.country ?? "";
+	const code = row.countryCode ?? "";
+	const img = code
+		? `<img src="/static/flags/${encodeURIComponent(code)}.gif" alt="${escapeHTML(code)}" title="${escapeHTML(country)}" height="11"> `
 		: "";
-	return `${img}${escapeHTML(row.country) || "-"}`;
+	return `${img}${escapeHTML(country) || "-"}`;
 }
 
 // familyFilterHTML renders the "All | IPv4 only | IPv6 only" links above the
@@ -110,6 +122,7 @@ function renderFullTable(
 	activeSort: string | undefined,
 	activeDesc: boolean,
 	family: number | undefined,
+	capped: boolean,
 ): string {
 	const rows = ips
 		.map(
@@ -135,9 +148,14 @@ ${rows}
 </div>`
 		: `<p><i>No data yet. Please run a scan and import the results first.</i></p>`;
 
+	const capNote = capped
+		? `<p><i>Showing the ${ips.length} most recently reachable IPs — the server-rendered view is capped to keep this page renderable. The full live dataset is available via the <a href="/api/pool">JSON API</a> or the JavaScript view of this page.</i></p>`
+		: "";
+
 	return `<p>The table below lists tracked Google Web Server (GWS) IP addresses and their reachability status.</p>
 ${familyFilterHTML(url, family)}
 ${table}
+${capNote}
 <hr>
 <table border="0" cellpadding="2" cellspacing="0">
 <tr><td colspan="2"><b>Statistics</b></td></tr>
@@ -247,10 +265,23 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		return resp;
 	}
 
-	const { ips, scanMode, stats } = await loadPool(context.env.DB, { sortBy: sortCol?.dbKey, sortDesc: activeDesc, family });
+	// Rows arrive in the snapshot's natural order (last_seen DESC), capped
+	// to CRAWLER_TABLE_CAP, without country/countryCode -- decode those for
+	// the rows actually rendered (the JS view does the same client-side),
+	// then apply the requested sort over the enriched subset.
+	const { ips: naturalRows, scanMode, stats } = await loadPool(context.env.DB, { family, limit: CRAWLER_TABLE_CAP });
+	const capped = naturalRows.length >= CRAWLER_TABLE_CAP;
+	for (const row of naturalRows) {
+		if (row.ptrList.length > 0) {
+			const loc = decodeBest(row.ptrList);
+			row.country = loc.country;
+			row.countryCode = countryCode(loc.country);
+		}
+	}
+	const ips = sortIPRows(naturalRows, sortCol?.dbKey, activeDesc);
 	const html = pageShell({
 		title: "Home",
-		body: renderFullTable(url, ips, stats, scanMode, activeSort, activeDesc, family),
+		body: renderFullTable(url, ips, stats, scanMode, activeSort, activeDesc, family, capped),
 		build,
 		description: DEFAULT_HOME_DESCRIPTION,
 	});

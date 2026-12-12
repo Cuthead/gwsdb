@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cuthead/gwsdb/internal/store"
@@ -109,9 +110,13 @@ func parsePoolTargets(rows []struct {
 // FetchPool returns every currently-reachable IP of family 4 or 6 in the
 // tracked pool, sorted by lastSeen ascending (oldest first), along with the
 // pool revision the snapshot was read at. No auth — /api/pool is the same
-// public endpoint the home page fetches.
+// public endpoint the home page fetches. The request is deliberately
+// UNFILTERED (no ?family= param) so it takes the Workers' zero-parse fast
+// path (snapshot chunks served by string concatenation, under the free
+// tier's 10ms CPU/invocation limit); the family split happens here in Go,
+// where decoding a few MB of JSON costs nothing metered.
 func FetchPool(ctx context.Context, apiBase string, family int) (PoolVersioned, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/pool?family=%d", apiBase, family), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/api/pool", nil)
 	if err != nil {
 		return PoolVersioned{}, err
 	}
@@ -132,10 +137,24 @@ func FetchPool(ctx context.Context, apiBase string, family int) (PoolVersioned, 
 	if err != nil {
 		return PoolVersioned{}, err
 	}
+	wantV6 := family == 6
+	targets = filterFamily(targets, wantV6)
 	sort.SliceStable(targets, func(i, j int) bool {
 		return targets[i].LastSeen.Before(targets[j].LastSeen)
 	})
 	return PoolVersioned{Version: out.Version, Targets: targets}, nil
+}
+
+// filterFamily keeps only the requested address family (v6 iff the address
+// contains a colon, matching src/ipAddr.ts's isIPv6 convention).
+func filterFamily(targets []PoolTarget, wantV6 bool) []PoolTarget {
+	out := targets[:0]
+	for _, t := range targets {
+		if strings.Contains(t.IP, ":") == wantV6 {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // PoolChanges is one /api/pool/changes delta: the pool rows whose revision

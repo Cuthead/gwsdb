@@ -51,8 +51,10 @@ func TestRecheckFeederWaitsForRecheckInterval(t *testing.T) {
 		requests <- time.Now()
 		switch r.URL.Path {
 		case "/api/pool":
-			if got := r.URL.Query().Get("family"); got != "4" {
-				t.Errorf("family = %q, want 4", got)
+			// Unfiltered request (zero-parse fast path server-side); the
+			// feeder filters to its own family client-side.
+			if got := r.URL.Query().Get("family"); got != "" {
+				t.Errorf("family = %q, want %q (unfiltered)", got, "")
 			}
 			_, _ = w.Write([]byte(`{"version":7,"ips":[{"ip":"192.0.2.1","lastSeen":"2026-08-19 11:00:00","status":"Reachable"}]}`))
 		case "/api/pool/changes":
