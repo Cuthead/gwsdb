@@ -1,0 +1,14 @@
+-- Migration 0022: drop idx_ip_pool_last_seen.
+--
+-- The only query it ever served is listKnownIPs's ORDER BY last_seen DESC
+-- -- the pre-snapshot render path, dead since renders moved to
+-- pool_snapshot (listKnownIPsJSON sorts in-DB; SQLite CPU is not metered
+-- under the Workers limit). Meanwhile every success upsert mutates
+-- last_seen (the heartbeat), so each of the ~6-12k daily upserts rewrote
+-- the index entry too: ~25k of the ~50k rows the free tier allows, spent
+-- purely on write amplification for an index nothing reads.
+--
+-- topIPsForPublish keeps idx_ip_pool_publish, the delta sync keeps
+-- idx_ip_pool_revision, and the PTR round-robin keeps
+-- idx_ip_pool_ptr_checked_at -- those are all seek-driven.
+DROP INDEX idx_ip_pool_last_seen;

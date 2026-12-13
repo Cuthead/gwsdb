@@ -595,12 +595,16 @@ interface PTRCacheRow {
 // re-queries each pool IP every ~30 days, so taking the TTL literally made
 // nearly every query-page view of a pool IP a cache miss -- each miss paid a
 // live DoH round trip plus a savePTR write batch (ptr_cache upsert +
-// ip_pool.ptr_checked_at + a pool revision bump), ~12k times/day. Within the
-// serve window a read is one row read and zero writes; past it the next read
-// refills live (amortized to ~1 refill per IP per window for enumeration
-// traffic). Google's PTR records are stable enough that serving up to 7 days
-// stale is invisible on a display-only field.
-const PTR_SERVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+// ip_pool.ptr_checked_at + a pool revision bump), ~12k times/day. The
+// window matches the round-robin's 30d cadence so a first-touch refill and
+// a round-robin refresh are the same event, not two: enumeration bots
+// reading ~10k distinct IPs/day were re-resolving and rewriting every entry
+// they touched (~30k rows written/day at a 7d window, the top write
+// offender) -- the round-robin already refreshes everything on the same
+// schedule, so the shorter window bought only latency, not freshness.
+// Google's PTR records are stable enough that 30d-stale is invisible on a
+// display-only field.
+const PTR_SERVE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 // getPTR returns a cached PTR/geo lookup for ip if present and not older than
 // the serve window above. ttl_seconds is still stored (the observed DNS TTL)
@@ -750,12 +754,14 @@ interface HostCacheRow {
 
 // HOST_SERVE_WINDOW_MS is getHost's equivalent of PTR_SERVE_WINDOW_MS -- see
 // that comment. Forward A/AAAA records for 1e100.net hostnames are stable, so
-// serving up to 7d stale keeps repeat /query hostname lookups at one row
-// read instead of a live DoH refill + host_cache write each. At 24h the
-// refill+rewrite still ran ~6k/day under bot traffic (each rewrite is a
-// row write for data that almost never changed); 7d amortizes that ~7x
-// with nothing displayed going meaningfully stale.
-const HOST_SERVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+// a long window keeps repeat /query hostname lookups at one row read
+// instead of a live DoH refill + host_cache write each. At 24h the
+// refill+rewrite ran ~6k/day under bot traffic, and even 7d still left
+// ~7k/day (the hostname space being enumerated is large enough that
+// amortization needs the full 30d); a stale forward record costs at most a
+// wrong IP link on the hostname view, verifiable with the page's probe
+// button.
+const HOST_SERVE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 // getHost returns a cached forward A/AAAA lookup for hostname if present and
 // not older than the serve window above.
