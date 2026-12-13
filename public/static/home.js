@@ -28,9 +28,11 @@ import { decodeBest, countryCode } from './geo.js';
 	var OLD_CACHE_KEY = 'gwsdb_pool_v1';
 	var PAGE_SIZE = 1000;
 
-	var sortState = {col: null, dir: -1};
+	// Default sort: last RTT ascending. dir values: 0 = ascending, 1 =
+	// descending, 2 = natural (/api/pool) order.
 	// naturalOrder snapshots matched's post-filter order (the /api/pool
 	// sequence) so three-state sorting can restore it on the third click.
+	var sortState = {col: 'rtt', dir: 0};
 	var naturalOrder = [];
 	var page = 1;
 	// allRows is the full data set from /api/pool, kept in memory but never
@@ -71,37 +73,37 @@ import { decodeBest, countryCode } from './geo.js';
 	// jumps back to the first page. Matched entries are the same objects
 	// allRows holds, so sort/filter/renderPage can read them without
 	// touching DOM — necessary for virtualization (only the current page
-	// exists in the DOM at any time).
+	// exists in the DOM at any time). The status filter defaults to
+	// Reachable-only; "All" also shows Unreachable/never-checked rows.
 	function filter() {
 		var q = document.getElementById('searchInput').value.trim().toLowerCase();
 		var family = document.querySelector('input[name="family"]:checked').value;
+		var status = document.querySelector('input[name="status"]:checked').value;
 		var familyTotal = 0;
 		matched = [];
 		for (var i = 0; i < allRows.length; i++) {
 			var r = allRows[i];
 			var isIPv6 = r.ip.indexOf(':') !== -1;
 			var familyMatch = family === '6' ? isIPv6 : !isIPv6;
-			if (familyMatch) familyTotal++;
+			var statusMatch = status === 'all' || r.status === 'Reachable';
+			if (familyMatch && statusMatch) familyTotal++;
 			var hay = (r.ip + ' ' + (r.ptrList || []).join(' ') + ' ' + r.country).toLowerCase();
-			if (familyMatch && hay.indexOf(q) !== -1) {
+			if (familyMatch && statusMatch && hay.indexOf(q) !== -1) {
 				matched.push(r);
 			}
 		}
 		document.getElementById('familyCount').textContent = familyTotal;
 		naturalOrder = matched.slice();
+		applySort();
 		page = 1;
 		renderPage();
 	}
 
-	// sort reorders the matched data array (not DOM rows) and re-renders
-	// the current page. Sorting the in-memory array is O(n log n) over
-	// ~7600 objects — cheap compared to the old approach of sorting
-	// DOM nodes and re-appending them, which forced a layout pass per
-	// row. After sort, stay on the same page so re-sorting a long list
-	// doesn't lose the reader's place.
 	// sort cycles three states per column (like bgp.he.net's tables):
 	// first click sorts by the column's default direction, the second
 	// flips it, and the third restores the natural /api/pool order.
+	// After sort, stay on the same page so re-sorting a long list
+	// doesn't lose the reader's place.
 	function sort(col, defaultDesc) {
 		var cycle = defaultDesc ? [1, 0, 2] : [0, 1, 2];
 		if (sortState.col === col) {
@@ -109,6 +111,19 @@ import { decodeBest, countryCode } from './geo.js';
 		} else {
 			sortState = {col: col, dir: cycle[0]};
 		}
+		applySort();
+		renderPage();
+	}
+
+	// applySort re-orders matched per the current sortState and refreshes
+	// the header arrows. Called from sort() and from filter() (which
+	// rebuilds matched from scratch, then re-applies the active sort --
+	// including the RTT-ascending default on first load).
+	// Sorting the in-memory array is O(n log n) over ~7600 objects —
+	// cheap compared to the old approach of sorting DOM nodes, which
+	// forced a layout pass per row.
+	function applySort() {
+		var col = sortState.col;
 		var desc = sortState.dir === 1;
 
 		if (sortState.dir === 2) {
@@ -148,8 +163,6 @@ import { decodeBest, countryCode } from './geo.js';
 				? (sortState.dir === 2 ? '\u00a0\u00a0\u00a0' : '\u00a0\u00a0' + (desc ? '\u2193' : '\u2191'))
 				: '\u00a0\u00a0\u00a0';
 		}
-
-		renderPage();
 	}
 
 	function initControls() {
@@ -161,6 +174,8 @@ import { decodeBest, countryCode } from './geo.js';
 		});
 		var filters = document.querySelectorAll('input[name="family"]');
 		for (var i = 0; i < filters.length; i++) filters[i].addEventListener('change', filter);
+		var statusFilters = document.querySelectorAll('input[name="status"]');
+		for (var j = 0; j < statusFilters.length; j++) statusFilters[j].addEventListener('change', filter);
 		document.getElementById('prevButton').addEventListener('click', function () {
 			page--;
 			renderPage();

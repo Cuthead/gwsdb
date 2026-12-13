@@ -28,6 +28,8 @@ const CRAWLER_TABLE_CAP = 2000;
 // "country" it special-cases for the client-side-only decode), defaultDesc
 // mirrors static/home.js's data-sort-desc attributes so a first click on a
 // header sorts the same direction whether JS is available or not.
+// The default view (no ?sort=) is reachable IPs sorted by last RTT
+// ascending, matching static/home.js's default sortState.
 const DEFAULT_HOME_DESCRIPTION = "Live-updated list of known Google Web Server (GWS) IPs reachable from China, with PTR, country, and reachability status.";
 
 const sortColumns: Record<string, { dbKey: string; label: string; defaultDesc: boolean }> = {
@@ -36,7 +38,7 @@ const sortColumns: Record<string, { dbKey: string; label: string; defaultDesc: b
 	country: { dbKey: "country", label: "Country", defaultDesc: false },
 	firstSeen: { dbKey: "first_seen", label: "First Seen", defaultDesc: true },
 	lastSeen: { dbKey: "last_seen", label: "Last Reachable", defaultDesc: true },
-	rtt: { dbKey: "rtt", label: "Last RTT", defaultDesc: true },
+	rtt: { dbKey: "rtt", label: "Last RTT", defaultDesc: false },
 };
 const sortColumnOrder: (keyof typeof sortColumns)[] = ["ip", "ptr", "country", "firstSeen", "lastSeen", "rtt"];
 
@@ -87,9 +89,20 @@ function familyFilterHTML(url: URL, family: number | undefined): string {
 	return `<p>Family: ${option("All", null, family === undefined)} | ${option("IPv4 only", "4", family === 4)} | ${option("IPv6 only", "6", family === 6)}</p>`;
 }
 
+// statusFilterHTML renders the "Reachable only | All" links -- home.js's
+// status radio equivalent for readers without JS. Reachable-only is the
+// default (no ?status= param); ?status=all also shows Unreachable and
+// never-checked rows.
+function statusFilterHTML(url: URL, statusAll: boolean): string {
+	const option = (label: string, value: string | null, active: boolean) =>
+		active ? `<b>${escapeHTML(label)}</b>` : `<a href="${escapeHTML(withParams(url, { status: value }))}">${escapeHTML(label)}</a>`;
+	return `<p>Status: ${option("Reachable only", null, !statusAll)} | ${option("All", "all", statusAll)}</p>`;
+}
+
 // sortHeaderHTML renders the table's header row as plain links -- clicking
 // a column cycles three states like bgp.he.net: default direction, flipped
-// direction, then back to natural (pool) order by dropping the sort param.
+// direction, then back to the default view by dropping the sort param
+// (which is RTT-ascending, reachable-only -- not the raw pool order).
 // No JS involved, so this is the no-JS equivalent of home.js's data-sort
 // click handlers.
 function sortHeaderHTML(url: URL, activeSort: string | undefined, activeDesc: boolean): string {
@@ -122,6 +135,7 @@ function renderFullTable(
 	activeSort: string | undefined,
 	activeDesc: boolean,
 	family: number | undefined,
+	statusAll: boolean,
 	capped: boolean,
 ): string {
 	const rows = ips
@@ -154,6 +168,7 @@ ${rows}
 
 	return `<p>The table below lists tracked Google Web Server (GWS) IP addresses and their reachability status.</p>
 ${familyFilterHTML(url, family)}
+${statusFilterHTML(url, statusAll)}
 ${table}
 ${capNote}
 <hr>
@@ -194,6 +209,12 @@ function jsShellBody(buildRevision: string): string {
 <input type="radio" id="family6" name="family" value="6">
 <label for="family6">IPv6</label>
 </div>
+<div class="gwsdb-family-tabs" role="group" aria-label="Reachability status">
+<input type="radio" id="statusOk" name="status" value="reachable" checked>
+<label for="statusOk">Reachable</label>
+<input type="radio" id="statusAll" name="status" value="all">
+<label for="statusAll">All</label>
+</div>
 <div class="gwsdb-scroll gwsdb-tab-panel gwsdb-hidden" id="ipTableWrap">
 <table class="gwsdb-data gwsdb-pool" id="ipTable">
 <thead><tr>
@@ -202,7 +223,7 @@ function jsShellBody(buildRevision: string): string {
 <th scope="col"><a href="#" data-sort="country" data-sort-desc="0">Country<span class="arrow" data-col="country">&nbsp;&nbsp;&nbsp;</span></a></th>
 <th scope="col"><a href="#" data-sort="firstSeen" data-sort-desc="1">First Seen<span class="arrow" data-col="firstSeen">&nbsp;&nbsp;&nbsp;</span></a></th>
 <th scope="col"><a href="#" data-sort="lastSeen" data-sort-desc="1">Last Reachable<span class="arrow" data-col="lastSeen">&nbsp;&nbsp;&nbsp;</span></a></th>
-<th scope="col"><a href="#" data-sort="rtt" data-sort-desc="1">Last RTT<span class="arrow" data-col="rtt">&nbsp;&nbsp;&nbsp;</span></a></th>
+<th scope="col"><a href="#" data-sort="rtt" data-sort-desc="0">Last RTT<span class="arrow" data-col="rtt">&nbsp;&nbsp;&nbsp;</span></a></th>
 </tr></thead>
 <tbody id="ipTableBody">
 </tbody>
@@ -237,20 +258,22 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	}
 
 	// Crawler/archiver and nojs=1 path: full server-rendered table, sortable
-	// (?sort=/&desc=) and filterable by family (?family=4|6) via plain links
-	// since there's no JS to do it client-side. Edge-cached per exact URL the
-	// same way api/pool.ts caches /api/pool -- otherwise every bot hit (and
-	// every ?nojs=1, trivially repeatable by anyone) pays a full D1 read.
+	// (?sort=/&desc=) and filterable by family (?family=4|6) and status
+	// (?status=all) via plain links since there's no JS to do it client-side.
+	// Defaults match the JS view: reachable IPs only, sorted by last RTT
+	// ascending. Edge-cached per exact URL the same way api/pool.ts caches
+	// /api/pool -- otherwise every bot hit (and every ?nojs=1, trivially
+	// repeatable by anyone) pays a full D1 read.
 	const sortParam = url.searchParams.get("sort");
-	const sortCol = sortParam && Object.prototype.hasOwnProperty.call(sortColumns, sortParam) ? sortColumns[sortParam] : undefined;
-	const activeSort = sortCol ? sortParam! : undefined;
-	const activeDesc = sortCol
-		? url.searchParams.get("desc") === null
-			? sortCol.defaultDesc
-			: url.searchParams.get("desc") === "1"
-		: true;
+	const hasSort = sortParam !== null && Object.prototype.hasOwnProperty.call(sortColumns, sortParam);
+	// No ?sort= falls back to the RTT-ascending default, not natural order.
+	const sortCol = sortColumns[hasSort ? sortParam! : "rtt"]!;
+	const activeSort = hasSort ? sortParam! : "rtt";
+	const descParam = url.searchParams.get("desc");
+	const activeDesc = descParam !== null ? descParam === "1" : sortCol.defaultDesc;
 	const familyParam = url.searchParams.get("family");
 	const family = familyParam === "4" ? 4 : familyParam === "6" ? 6 : undefined;
+	const statusAll = url.searchParams.get("status") === "all";
 
 	const version = await poolVersion(context.env.DB);
 	const cache = caches.default;
@@ -268,7 +291,8 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	// Rows arrive in the snapshot's natural order (last_seen DESC), capped
 	// to CRAWLER_TABLE_CAP, without country/countryCode -- decode those for
 	// the rows actually rendered (the JS view does the same client-side),
-	// then apply the requested sort over the enriched subset.
+	// then apply the status filter and the requested sort over the
+	// enriched subset.
 	const { ips: naturalRows, scanMode, stats } = await loadPool(context.env.DB, { family, limit: CRAWLER_TABLE_CAP });
 	const capped = naturalRows.length >= CRAWLER_TABLE_CAP;
 	for (const row of naturalRows) {
@@ -278,10 +302,11 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 			row.countryCode = countryCode(loc.country);
 		}
 	}
-	const ips = sortIPRows(naturalRows, sortCol?.dbKey, activeDesc);
+	const visibleRows = statusAll ? naturalRows : naturalRows.filter((r) => r.status === "Reachable");
+	const ips = sortIPRows(visibleRows, sortCol.dbKey, activeDesc);
 	const html = pageShell({
 		title: "Home",
-		body: renderFullTable(url, ips, stats, scanMode, activeSort, activeDesc, family, capped),
+		body: renderFullTable(url, ips, stats, scanMode, activeSort, activeDesc, family, statusAll, capped),
 		build,
 		description: DEFAULT_HOME_DESCRIPTION,
 	});
