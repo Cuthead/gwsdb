@@ -143,7 +143,7 @@ func TestFlusherRetriesFailedBatch(t *testing.T) {
 func TestPruneCandidatesAccumulateUntilMaintenanceSuccess(t *testing.T) {
 	s := New(Config{})
 	first := []store.IPCheck{{IP: "192.0.2.2"}, {IP: "192.0.2.1"}, {IP: "192.0.2.2"}}
-	s.recordPruneCandidates(first, false)
+	s.recordPruneCandidates(first, nil, false)
 
 	current := []store.IPCheck{{IP: "192.0.2.3"}, {IP: "192.0.2.1"}}
 	got := s.pruneCandidates(current, true)
@@ -162,7 +162,7 @@ func TestPruneCandidatesAccumulateUntilMaintenanceSuccess(t *testing.T) {
 	if retry := s.pruneCandidates(current, true); len(retry) != len(want) {
 		t.Fatalf("retry candidates = %v, want %v", retry, want)
 	}
-	s.recordPruneCandidates(current, true)
+	s.recordPruneCandidates(current, want, true)
 	if got := s.pruneCandidates(nil, true); len(got) != 0 {
 		t.Fatalf("candidates after maintenance success = %v, want empty", got)
 	}

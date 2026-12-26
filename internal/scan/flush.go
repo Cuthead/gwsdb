@@ -186,23 +186,29 @@ func (s *Scanner) flush(ctx context.Context) bool {
 	}
 
 	pruneIPs := s.pruneCandidates(filtered, maintenance)
-	pruneOK, err := ingest.Submit(flushCtx, s.cfg.APIBase, s.cfg.Token, filtered, maintenance, pruneIPs)
+	accepted, pruneSent, pruneOK, err := ingest.SubmitChunked(flushCtx, s.cfg.APIBase, s.cfg.Token, filtered, maintenance, pruneIPs)
 	if err != nil {
-		// Retain only the rows that would actually submit (successes +
-		// known-good failures), not the raw buffer: an extended outage
-		// (D1 daily quota exhausted, API down) must not accumulate every
-		// probe result in memory at ~10/s for its whole duration. The
-		// retained set re-filters idempotently on each retry.
-		s.requeue(filtered, scanned)
-		log.Printf("scan: flush: submit: %v — retaining %d checks for next flush", err, len(filtered))
-		return false
+		// Chunks before the failing POST are committed server-side;
+		// resubmitting them would double-increment times_seen. Retain
+		// only the remainder.
+		remaining := filtered[accepted:]
+		if len(remaining) > 0 {
+			s.requeue(remaining, scanned)
+			log.Printf("scan: flush: submit: %v — accepted %d checks, retaining %d for next flush", err, accepted, len(remaining))
+			return false
+		}
+		// All checks landed; only the maintenance POST failed. The prune
+		// set stays in the accumulator for the next window -- fall
+		// through to the normal completion path.
+		log.Printf("scan: flush: submit (maintenance): %v — %d checks committed, prune deferred", err, accepted)
+		pruneOK = false
 	}
 	maintenanceComplete := maintenance && pruneOK
 	if maintenanceComplete {
 		s.lastMaintenanceAt = time.Now().UTC()
 		s.nextPruneRetryAt = time.Time{}
 	}
-	s.recordPruneCandidates(filtered, maintenanceComplete)
+	s.recordPruneCandidates(filtered, pruneIPs[:pruneSent], pruneOK)
 	if maintenance && !pruneOK {
 		s.nextPruneRetryAt = time.Now().UTC().Add(pruneRetryInterval)
 		log.Printf("scan: flush: history prune failed — retaining %d IPs for next maintenance batch", len(s.pruneIPs))
@@ -241,16 +247,32 @@ func (s *Scanner) pruneCandidates(checks []store.IPCheck, maintenance bool) []st
 	return ips
 }
 
-// recordPruneCandidates advances the accumulator only after Submit succeeds.
-// A failed maintenance request therefore keeps all candidates for its retry.
-func (s *Scanner) recordPruneCandidates(checks []store.IPCheck, maintenance bool) {
-	if maintenance {
-		clear(s.pruneIPs)
-		return
+// recordPruneCandidates advances the accumulator after a submit round.
+// Prune candidates carried by a successful (pruneOK) maintenance POST are
+// dropped -- but only the ones actually sent: SubmitChunked caps the list
+// per request, and the overflow must survive into the next window. The
+// batch's own IPs are added unless the maintenance POST already carried
+// them; re-pruning an already-pruned IP is a server-side no-op either
+// way, but skipping keeps the accumulator empty after a fully-sent
+// window. A failed prune (pruneOK=false) keeps everything.
+func (s *Scanner) recordPruneCandidates(checks []store.IPCheck, sentPrune []string, pruneOK bool) {
+	if pruneOK {
+		for _, ip := range sentPrune {
+			delete(s.pruneIPs, ip)
+		}
 	}
 	for _, check := range checks {
+		if pruneOK && containsString(sentPrune, check.IP) {
+			continue // the maintenance POST carried it
+		}
 		s.pruneIPs[check.IP] = struct{}{}
 	}
+}
+
+// containsString reports whether s is in the sorted slice.
+func containsString(sorted []string, s string) bool {
+	i := sort.SearchStrings(sorted, s)
+	return i < len(sorted) && sorted[i] == s
 }
 
 // requeueSuccesses keeps only OK rows from a raw check buffer -- used on

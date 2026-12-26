@@ -3,9 +3,11 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,5 +165,89 @@ func TestFetchPoolChangesParsesDeltaAndReset(t *testing.T) {
 	}
 	if !changes.Reset || changes.Version != 12 || changes.Targets != nil || changes.Removed != nil {
 		t.Fatalf("changes = %+v, want reset at 12", changes)
+	}
+}
+
+func TestSubmitChunkedDrainsBacklogInBoundedPosts(t *testing.T) {
+	var mu sync.Mutex
+	var posts struct {
+		checks []int
+		maint  []bool
+		prune  []int
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Checks      []json.RawMessage `json:"checks"`
+			Maintenance bool              `json:"maintenance"`
+			PruneIPs    []string          `json:"pruneIPs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		posts.checks = append(posts.checks, len(body.Checks))
+		posts.maint = append(posts.maint, body.Maintenance)
+		posts.prune = append(posts.prune, len(body.PruneIPs))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"checks":0,"pruneOk":true}`))
+	}))
+	defer server.Close()
+
+	checks := make([]store.IPCheck, 1200)
+	for i := range checks {
+		checks[i] = store.IPCheck{IP: fmt.Sprintf("192.0.2.%d", i%254+1), OK: true}
+	}
+	pruneIPs := make([]string, 2500)
+	for i := range pruneIPs {
+		pruneIPs[i] = fmt.Sprintf("198.51.100.%d", i%254+1)
+	}
+
+	accepted, pruneSent, pruneOK, err := SubmitChunked(context.Background(), server.URL, "token", checks, true, pruneIPs)
+	if err != nil || !pruneOK {
+		t.Fatalf("SubmitChunked: accepted=%d pruneSent=%d pruneOK=%v err=%v", accepted, pruneSent, pruneOK, err)
+	}
+	if accepted != 1200 || pruneSent != maxSubmitPruneIPs {
+		t.Fatalf("accepted=%d pruneSent=%d, want 1200/%d", accepted, pruneSent, maxSubmitPruneIPs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(posts.checks) != 3 {
+		t.Fatalf("POST count = %d, want 3", len(posts.checks))
+	}
+	for i, n := range posts.checks {
+		if n > maxSubmitChecks {
+			t.Fatalf("POST %d carried %d checks, cap %d", i, n, maxSubmitChecks)
+		}
+		if i < 2 && posts.maint[i] {
+			t.Fatalf("POST %d carried maintenance early", i)
+		}
+	}
+	if !posts.maint[2] || posts.prune[2] != maxSubmitPruneIPs {
+		t.Fatalf("maintenance POST: maint=%v prune=%d, want true/%d", posts.maint[2], posts.prune[2], maxSubmitPruneIPs)
+	}
+}
+
+func TestSubmitChunkedPartialFailureReturnsAcceptedPrefix(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if posts.Add(1) == 2 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"checks":0}`))
+	}))
+	defer server.Close()
+
+	checks := make([]store.IPCheck, 1200)
+	for i := range checks {
+		checks[i] = store.IPCheck{IP: fmt.Sprintf("192.0.2.%d", i%254+1), OK: true}
+	}
+	accepted, _, _, err := SubmitChunked(context.Background(), server.URL, "token", checks, false, nil)
+	if err == nil {
+		t.Fatal("SubmitChunked should fail on the second POST")
+	}
+	if accepted != maxSubmitChecks {
+		t.Fatalf("accepted = %d, want %d (committed before the failure)", accepted, maxSubmitChecks)
 	}
 }

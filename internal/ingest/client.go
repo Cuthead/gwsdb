@@ -234,6 +234,62 @@ type submitPayload struct {
 // Submit posts already-parsed-and-filtered checks to the Cloudflare-hosted
 // API (functions/ingest.ts), which writes them to ip_checks via
 // insertCheckRows.
+// maxSubmitChecks caps how many checks one POST /ingest may carry. The
+// handler's Worker CPU scales with request size (JSON parse plus per-IP
+// normalization), and during a long submit outage the retained buffer
+// grows into the thousands: one giant POST then crosses the Worker CPU
+// wall (1102) and every retry dies before reaching D1 -- a livelock only
+// a scanner restart (dropping the whole backlog) used to break. Chunked
+// POSTs keep each request at a couple of steady-state flushes' size
+// (~13-14ms CPU measured) so a backlog drains through the same path that
+// made it.
+const maxSubmitChecks = 500
+
+// maxSubmitPruneIPs caps the prune IP list of a maintenance POST for the
+// same CPU reason. Overflow stays in the scanner's accumulator and rides
+// the next maintenance window, draining an outage-sized set over a few
+// windows instead of one oversized request.
+const maxSubmitPruneIPs = 2000
+
+// SubmitChunked drains checks in maxSubmitChecks-sized POSTs. The
+// maintenance flag and (up to maxSubmitPruneIPs) prune candidates ride
+// the final POST only, so a failure before it means maintenance was
+// never attempted and the accumulator keeps everything. It returns how
+// many checks the server committed (chunks before a failure are already
+// in D1 -- resubmitting them would double-increment times_seen), how
+// many prune IPs the maintenance POST carried, and the prune outcome.
+func SubmitChunked(ctx context.Context, apiBase, token string, checks []store.IPCheck, maintenance bool, pruneIPs []string) (accepted int, pruneSent int, pruneOK bool, err error) {
+	pruneOK = true
+	if len(checks) == 0 {
+		if !maintenance || len(pruneIPs) == 0 {
+			return 0, 0, true, nil
+		}
+		ips := pruneIPs[:min(len(pruneIPs), maxSubmitPruneIPs)]
+		ok, err := Submit(ctx, apiBase, token, []store.IPCheck{}, true, ips)
+		if err != nil {
+			return 0, 0, pruneOK, err
+		}
+		return 0, len(ips), ok, nil
+	}
+	for accepted < len(checks) {
+		end := min(accepted+maxSubmitChecks, len(checks))
+		last := end == len(checks)
+		if maintenance && last {
+			ips := pruneIPs[:min(len(pruneIPs), maxSubmitPruneIPs)]
+			ok, err := Submit(ctx, apiBase, token, checks[accepted:end], true, ips)
+			if err != nil {
+				return accepted, 0, pruneOK, err
+			}
+			return end, len(ips), ok, nil
+		}
+		if _, err := Submit(ctx, apiBase, token, checks[accepted:end], false, nil); err != nil {
+			return accepted, 0, pruneOK, err
+		}
+		accepted = end
+	}
+	return accepted, 0, pruneOK, nil
+}
+
 func Submit(ctx context.Context, apiBase, token string, checks []store.IPCheck, maintenance bool, pruneIPs []string) (bool, error) {
 	if pruneIPs == nil {
 		pruneIPs = []string{}
