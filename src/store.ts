@@ -261,6 +261,23 @@ export async function pruneCheckHistory(db: D1Database, ips: string[]): Promise<
 						)`,
 				)
 				.bind(...dead.map((row) => row.ip)),
+			// Delete the evicted IP's check history too. The pool row is gone
+			// (guarded by the NOT EXISTS above), so keeping its all-failure
+			// history would orphan it forever -- every eviction used to leave
+			// up to CHECK_HISTORY_RETENTION rows that nothing ever deleted
+			// again, growing the file monotonically (a contributor to the
+			// Dec 2026 500 MB cap incident). The NOT EXISTS on ip_pool
+			// re-checks at delete time: if a success raced in and kept the
+			// pool row alive, its history stays too.
+			db
+				.prepare(
+					`DELETE FROM ip_checks
+					 WHERE ip IN (${deadPlaceholders})
+						AND NOT EXISTS (
+							SELECT 1 FROM ip_pool WHERE ip_pool.ip = ip_checks.ip
+						)`,
+				)
+				.bind(...dead.map((row) => row.ip)),
 		]);
 	}
 }
@@ -460,8 +477,8 @@ export async function poolResetVersion(db: D1Database): Promise<number> {
 // mapping the caller-facing key to the actual SQL expression -- sortBy is
 // caller-controlled (query param), so it must never be interpolated directly.
 const listKnownIPsSortColumns: Record<string, string> = {
-	ip: "ip_pool.ip",
-	ptr: "ptr_cache.ptr_hostname",
+	ip: "ip",
+	ptr: "ptr_hostname",
 	status: "last_check_ok",
 	first_seen: "first_seen",
 	last_seen: "last_seen",
@@ -481,43 +498,63 @@ export interface ListKnownIPsOptions {
 	limit?: number;
 }
 
-// listKnownIPsJSON returns the full pool in the snapshot's serialized row
-// shape (an IPRow-per-element JSON array, ordered last_seen DESC) as ONE
-// text value, built entirely D1-side via json_group_array. The Workers
-// runtime never parses or re-serializes it: a rebuild's worker CPU drops
-// from ~80ms (D1 response parse + toIPRow map + JSON.stringify of 25k
-// rows, past the free tier's 10ms/invocation wall, so CPU-killed retries
-// were the only path to a completed snapshot) to a few ms of string
-// slicing. SQLite's own CPU is not metered under the Workers limit.
+// writePoolSnapshotD1 rebuilds pool_snapshot entirely D1-side: one atomic
+// db.batch of [DELETE, INSERT...SELECT] where the INSERT chunks the pool
+// into ~90KB payloads via a running-sum window and serializes each row with
+// json_object. The worker binds ~50 bytes total -- its CPU stays at ~1ms
+// regardless of pool size.
 //
-// The ordered subquery feeds json_group_array in last_seen DESC order; the
-// LIMIT -1 forces materialization so the ORDER BY is honored rather than
-// flattened away. ptrList is rebuilt from the "; "-joined ptr_hostname
-// column; DNS names cannot contain quotes or backslashes, and both are
-// stripped defensively anyway (json() would reject the array otherwise).
-export async function listKnownIPsJSON(db: D1Database): Promise<string> {
-	const row = await db
-		.prepare(
-			`SELECT json_group_array(json_object(
-				'ip', ip,
-				'revision', revision,
-				'ptrList', json(CASE WHEN COALESCE(ptr_hostname, '') = '' THEN '[]'
-					ELSE '["' || REPLACE(REPLACE(REPLACE(COALESCE(ptr_hostname, ''), '\\', ''), '"', ''), '; ', '","') || '"]' END),
-				'status', CASE WHEN last_check_ok IS NULL THEN '-' WHEN last_check_ok = 1 THEN 'Reachable' ELSE 'Unreachable' END,
-				'firstSeen', CASE WHEN first_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', first_seen) END,
-				'lastSeen', CASE WHEN last_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', last_seen) END,
-				'lastRttMs', COALESCE(last_rtt_ms, 0)
-			)) AS payload
-			FROM (
-				SELECT ip_pool.ip, revision, last_check_ok, first_seen, last_seen, last_rtt_ms, ptr_cache.ptr_hostname
+// This replaced two earlier designs that both blew the free tier's 10ms
+// CPU/invocation wall as the pool grew past ~35k rows, freezing the
+// snapshot: first row-by-row JS serialization (parse + map + stringify
+// ~80ms), then "serialize in SQLite, slice and bind in the worker" --
+// binding 120 statements x 60KB (~7MB of string copies) was still enough
+// CPU to get the write killed mid-flight (1102) on every rebuild attempt,
+// leaving the snapshot stale and every stale-finding caller re-reading
+// ~109k rows. Here SQLite does the chunking, serialization, and insertion;
+// the worker never touches the payload.
+//
+// Row shape must exactly match what /api/pool serves and home.js expects
+// (IPRow minus country). ptrList is rebuilt from the "; "-joined
+// ip_pool.ptr_hostname column (migration 0023; no ptr_cache join -- the
+// join's ~2 probes per pool row made the rebuild read 3x the pool size).
+// DNS names cannot contain quotes or backslashes; both are stripped
+// defensively anyway (json() would reject the array otherwise).
+//
+// The ordered subquery feeds the window in last_seen DESC order; LIMIT -1
+// forces materialization so ORDER BY is honored rather than flattened away.
+export async function writePoolSnapshotD1(db: D1Database, version: number, generatedAt: string): Promise<void> {
+	await db.batch([
+		db.prepare(`DELETE FROM pool_snapshot`),
+		db.prepare(
+			`INSERT INTO pool_snapshot (id, version, generated_at, payload)
+			WITH ordered AS (
+				SELECT json_object(
+					'ip', ip,
+					'revision', revision,
+					'ptrList', json(CASE WHEN COALESCE(ptr_hostname, '') = '' THEN '[]'
+						ELSE '["' || REPLACE(REPLACE(REPLACE(COALESCE(ptr_hostname, ''), '\\', ''), '"', ''), '; ', '","') || '"]' END),
+					'status', CASE WHEN last_check_ok IS NULL THEN '-' WHEN last_check_ok = 1 THEN 'Reachable' ELSE 'Unreachable' END,
+					'firstSeen', CASE WHEN first_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', first_seen) END,
+					'lastSeen', CASE WHEN last_seen IS NULL THEN '-' ELSE strftime('%Y-%m-%d %H:%M:%S', last_seen) END,
+					'lastRttMs', COALESCE(last_rtt_ms, 0)
+				) AS rj,
+				ROW_NUMBER() OVER (ORDER BY last_seen DESC) AS rn
 				FROM ip_pool
-				LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip
-				ORDER BY last_seen DESC
 				LIMIT -1 OFFSET 0
-			)`,
+			),
+			chunked AS (
+				SELECT rj,
+					COALESCE(SUM(LENGTH(rj)) OVER (ORDER BY rn ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) / 90000 AS chunk
+				FROM ordered
+				LIMIT -1 OFFSET 0
+			)
+			SELECT chunk, ?, ?, json_group_array(rj) FROM chunked GROUP BY chunk
+			UNION ALL
+			SELECT 0, ?, ?, '[]' WHERE NOT EXISTS (SELECT 1 FROM ip_pool)`,
 		)
-		.first<{ payload: string }>();
-	return row?.payload ?? "[]";
+			.bind(version, generatedAt, version, generatedAt),
+	]);
 }
 
 // listKnownIPs returns IPs from the tracked pool (ip_pool), along with each
@@ -526,9 +563,8 @@ export async function listKnownIPs(db: D1Database, opts: ListKnownIPsOptions): P
 	const col = listKnownIPsSortColumns[opts.sortBy ?? ""] ?? "last_seen";
 	const dir = opts.sortDesc ? "DESC" : "ASC";
 
-	let q = `SELECT ip_pool.ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_cache.ptr_hostname, '') AS ptr_hostname
-		FROM ip_pool
-		LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip`;
+	let q = `SELECT ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_hostname, '') AS ptr_hostname
+		FROM ip_pool`;
 
 	const where: string[] = [];
 	const args: unknown[] = [];
@@ -536,7 +572,7 @@ export async function listKnownIPs(db: D1Database, opts: ListKnownIPsOptions): P
 	if (opts.family === 4) where.push(`is_ipv6 = 0`);
 	else if (opts.family === 6) where.push(`is_ipv6 = 1`);
 	if (opts.search) {
-		where.push(`(ip_pool.ip LIKE ? OR ptr_cache.ptr_hostname LIKE ?)`);
+		where.push(`(ip LIKE ? OR ptr_hostname LIKE ?)`);
 		const pattern = `%${opts.search}%`;
 		args.push(pattern, pattern);
 	}
@@ -560,11 +596,10 @@ export async function listKnownIPsChanged(
 	throughRevision: number,
 	limit?: number,
 ): Promise<IPStatus[]> {
-	let q = `SELECT ip_pool.ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_cache.ptr_hostname, '') AS ptr_hostname
+	let q = `SELECT ip, revision, is_ipv6, scan_mode, first_seen, last_seen, last_rtt_ms, times_seen, last_checked_at, last_check_ok, COALESCE(ptr_hostname, '') AS ptr_hostname
 			FROM ip_pool
-			LEFT JOIN ptr_cache ON ptr_cache.ip = ip_pool.ip
 			WHERE revision > ? AND revision <= ?
-			ORDER BY revision ASC, ip_pool.ip ASC`;
+			ORDER BY revision ASC, ip ASC`;
 	// limit lets /api/pool/changes detect absurdly wide ranges (rollback
 	// aftereffects, eviction waves) cheaply: the caller sees the cap hit and
 	// answers reset instead of streaming a delta that costs a full-pool read.
@@ -651,8 +686,8 @@ const ptrCacheUpsertSQL = `INSERT INTO ptr_cache (ip, ptr_hostname, lookup_ok, t
 		ttl_seconds  = excluded.ttl_seconds,
 		checked_at   = excluded.checked_at`;
 
-const ptrCursorUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ? WHERE ip = ?`;
-const ptrCursorRevisionUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ?, revision = (SELECT version FROM pool_revision WHERE singleton = 1) WHERE ip = ?`;
+const ptrCursorUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ?, ptr_hostname = ? WHERE ip = ?`;
+const ptrCursorRevisionUpdateSQL = `UPDATE ip_pool SET ptr_checked_at = ?, ptr_hostname = ?, revision = (SELECT version FROM pool_revision WHERE singleton = 1) WHERE ip = ?`;
 
 // SELECT old hostnames for comparison, in chunks only because of D1's bound
 // parameter cap per statement (not because of cost -- this reads one row per
@@ -706,7 +741,7 @@ export async function savePTRBatch(db: D1Database, entries: PTRCacheEntry[]): Pr
 			return [
 				db
 					.prepare(changed ? ptrCursorRevisionUpdateSQL : ptrCursorUpdateSQL)
-					.bind(checkedAt, e.ip),
+					.bind(checkedAt, hostname, e.ip),
 				db.prepare(ptrCacheUpsertSQL).bind(e.ip, hostname, e.lookupOk ? 1 : 0, e.ttlSeconds, checkedAt),
 			];
 		});

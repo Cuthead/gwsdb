@@ -27,8 +27,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "gwsdb",
-      "database_id": "d4e3df1f-07d5-4924-be21-5574125ef400",
+      "database_name": "gwsdb2",
+      "database_id": "3a6d0d3c-d622-46f1-9c0a-b0c38965c6d9",
       "migrations_dir": "./migrations"
     }
   ],

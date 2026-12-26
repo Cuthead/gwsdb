@@ -20,7 +20,7 @@
 // free tier's 10ms/invocation limit 100+ times/day once the pool grew
 // past ~20k rows; concatenation keeps a serve at ~2-5ms.
 import { formatTime } from "../../src/html";
-import { countIPRows, loadPool, poolSnapshotPayload, rebuildPoolSnapshot } from "../../src/pool";
+import { loadPool, poolSnapshotPayload, rebuildPoolSnapshot } from "../../src/pool";
 import { overview, poolVersion } from "../../src/store";
 import type { Env } from "../../src/env";
 
@@ -55,14 +55,16 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	}
 
 	if (family === undefined) {
-		// Zero-parse serve. A stale/missing snapshot is rebuilt here too:
-		// rebuildPoolSnapshot serializes D1-side (listKnownIPsJSON) and
-		// writes the chunks by string slicing, so both the write and this
-		// response stay under the CPU wall -- no parse anywhere.
+		// Zero-parse serve. A stale/missing snapshot is rebuilt D1-side
+		// (writePoolSnapshotD1: SQLite chunks and serializes; the worker
+		// binds ~50 bytes), so both the write and this response stay under
+		// the CPU wall -- no parse anywhere.
 		let snap = await poolSnapshotPayload(context.env.DB);
 		if (!snap || !snap.usable) {
-			const built = await rebuildPoolSnapshot(context.env.DB);
-			snap = { version: built.version, ageMs: 0, usable: true, ipsJSON: built.ipsJSON, count: countIPRows(built.ipsJSON) };
+			snap = (await rebuildPoolSnapshot(context.env.DB)) ?? snap;
+		}
+		if (!snap) {
+			return Response.json({ error: "pool snapshot unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
 		}
 		const stats = await overview(context.env.DB);
 		const body = `{"version":${snap.version},"ips":${snap.ipsJSON},"count":${snap.count},"scanMode":${JSON.stringify(
@@ -78,10 +80,11 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		return response;
 	}
 
-	const { ips, scanMode, stats, version: rowsVersion, snapshot } = await loadPool(context.env.DB, { family });
-	if (!snapshot && (await poolVersion(context.env.DB)) !== version) {
-		return Response.json({ error: "pool changed while loading" }, { status: 503, headers: { "Cache-Control": "no-store" } });
-	}
+	// Filtered (?family=) path: rows come from the snapshot (rebuilt
+	// D1-side if it was stale), so the response's version is the snapshot's
+	// own version -- the version re-check/503 of the pre-snapshot live
+	// renders no longer applies.
+	const { ips, scanMode, stats, version: rowsVersion } = await loadPool(context.env.DB, { family });
 
 	// Snapshot rows no longer carry country/countryCode (home.js decodes
 	// them client-side from ptrList -- see geo.js -- so shipping the
@@ -91,7 +94,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	const apiIPs = ips;
 
 	const body = {
-		version: snapshot ? rowsVersion : version,
+		version: rowsVersion,
 		ips: apiIPs,
 		count: apiIPs.length,
 		scanMode,

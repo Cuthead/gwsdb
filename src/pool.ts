@@ -14,7 +14,7 @@
 // scanner's hourly-ish GET /ingest doubles as the background refresher,
 // so crawler traffic almost always finds a warm snapshot.
 import { formatTime } from "./html";
-import { listKnownIPsJSON, listKnownIPsChanged, overview, poolVersion } from "./store";
+import { listKnownIPsChanged, overview, poolVersion, writePoolSnapshotD1 } from "./store";
 import type { IPStatus, Stats } from "./types";
 
 export interface IPRow {
@@ -55,9 +55,9 @@ export interface Pool {
 	ips: IPRow[];
 	scanMode: string;
 	stats: Stats;
-	// version is the pool revision the rows reflect: the snapshot's own
-	// version when snapshot is true, otherwise 0 and the caller manages
-	// the live version itself (read before, re-checked after the load).
+	// version is the pool revision the rows reflect -- always the
+	// snapshot's own version now that loadPool rebuilds D1-side instead of
+	// falling back to live renders.
 	version: number;
 	snapshot: boolean;
 }
@@ -199,55 +199,6 @@ export async function poolSnapshotPayload(db: D1Database): Promise<PoolSnapshotP
 	return { version: maxVersion, ageMs, usable: ageMs < SNAPSHOT_MAX_AGE_MS, ipsJSON, count };
 }
 
-// chunkJSONRows slices a serialized IPRow array (as produced by
-// listKnownIPsJSON / stored in pool_snapshot) into chunk payloads of at
-// most ~maxBytes, cutting only at row boundaries so every chunk stays
-// valid JSON. Rows are a couple hundred bytes, so a forward boundary is
-// always found within one row's length of the cap.
-function chunkJSONRows(ipsJSON: string, maxBytes: number): string[] {
-	if (ipsJSON.length <= 2) return ["[]"];
-	const chunks: string[] = [];
-	let start = 1; // skip the leading '['
-	while (start < ipsJSON.length - 1) {
-		let end = start + maxBytes;
-		if (end >= ipsJSON.length - 1) {
-			end = ipsJSON.length - 1; // drop the trailing ']'
-		} else {
-			const boundary = ipsJSON.indexOf("},{", end);
-			end = boundary === -1 ? ipsJSON.length - 1 : boundary + 1;
-		}
-		chunks.push(`[${ipsJSON.slice(start, end)}]`);
-		start = end + 1; // skip the ','
-	}
-	return chunks;
-}
-
-// refreshPoolSnapshot writes an already-serialized payload as the new
-// snapshot. All slicing and binding, no parsing -- the whole write phase
-// is a few ms of Worker CPU. db.batch() makes the DELETE+INSERTs atomic,
-// so a concurrent serve never assembles a mixed-version payload.
-async function refreshPoolSnapshot(db: D1Database, ipsJSON: string, version: number): Promise<void> {
-	const generatedAt = new Date().toISOString();
-	const statements = [
-		db.prepare(`DELETE FROM pool_snapshot`),
-		...chunkJSONRows(ipsJSON, SNAPSHOT_CHUNK_BYTES).map((payload, id) =>
-			db
-				.prepare(`INSERT INTO pool_snapshot (id, version, generated_at, payload) VALUES (?, ?, ?, ?)`)
-				.bind(id, version, generatedAt, payload),
-		),
-	];
-	await db.batch(statements);
-}
-
-// countIPRows counts rows in a serialized array by scanning for the
-// always-first "ip": key -- cheaper than a parse when only the count is
-// needed (the /api/pool fast path).
-export function countIPRows(ipsJSON: string): number {
-	let count = 0;
-	for (let pos = ipsJSON.indexOf('"ip":'); pos !== -1; pos = ipsJSON.indexOf('"ip":', pos + 5)) count++;
-	return count;
-}
-
 // extractIPs pulls just the ip fields from a serialized array -- the
 // scanner's known-good fetch needs no other field, and an indexOf scan
 // avoids paying a full JSON.parse in the /ingest request.
@@ -263,28 +214,29 @@ export function extractIPs(ipsJSON: string): string[] {
 	return out;
 }
 
-// rebuildPoolSnapshot refreshes the snapshot and returns the serialized
-// payload plus the version it was read at. Callers pass the live version
-// they read before the query when they have one (api/pool re-checks it
-// after); otherwise it is read here. The whole rebuild -- D1-side
-// serialization (listKnownIPsJSON), string slicing, one atomic batch -- is
-// a few ms of Worker CPU, so unlike the pre-serialization design it cannot
-// be CPU-killed mid-write: the snapshot always lands on the first attempt.
-// Callers that then PARSE the payload to serve their own response may
-// still die past the CPU wall, but the write has already committed and the
-// next request serves the fresh snapshot on the zero-parse path.
-export async function rebuildPoolSnapshot(db: D1Database, version?: number): Promise<{ ipsJSON: string; version: number }> {
+// rebuildPoolSnapshot refreshes the snapshot D1-side (writePoolSnapshotD1:
+// SQLite does the chunking, serialization, and insertion; the worker binds
+// ~50 bytes) and returns the freshly written payload by reading it back.
+// The write cannot be CPU-killed mid-flight -- the earlier designs that
+// serialized or bound the payload in JS both crossed the free tier's 10ms
+// CPU wall once the pool grew past ~35k rows (1102 mid-write, snapshot
+// frozen, every stale-finding caller re-reading ~109k rows). Callers that
+// PARSE the returned payload for their own response may still die past
+// the wall; the write has already committed and the next request serves
+// on the zero-parse path.
+export async function rebuildPoolSnapshot(
+	db: D1Database,
+	version?: number,
+): Promise<PoolSnapshotPayload | null> {
 	if (refreshInFlight) {
 		await refreshInFlight.catch(() => {});
 		// Someone else's rebuild may have landed; serve whatever is now
 		// current (age check is irrelevant here -- the caller was going to
 		// rebuild anyway, and a just-written snapshot is as good as it gets).
-		const snap = await poolSnapshotPayload(db);
-		if (snap) return { ipsJSON: snap.ipsJSON, version: snap.version };
+		return poolSnapshotPayload(db);
 	}
-	const ipsJSON = await listKnownIPsJSON(db);
 	const ver = version ?? (await poolVersion(db));
-	const task = refreshPoolSnapshot(db, ipsJSON, ver).catch((err: unknown) =>
+	const task = writePoolSnapshotD1(db, ver, new Date().toISOString()).catch((err: unknown) =>
 		console.error("pool: snapshot refresh:", err),
 	);
 	refreshInFlight = task;
@@ -293,7 +245,7 @@ export async function rebuildPoolSnapshot(db: D1Database, version?: number): Pro
 	} finally {
 		refreshInFlight = null;
 	}
-	return { ipsJSON, version: ver };
+	return poolSnapshotPayload(db);
 }
 
 // --- Row filtering/sorting (formerly SQL) -----------------------------------
@@ -354,48 +306,40 @@ export function sortIPRows(ips: IPRow[], sortBy: string | undefined, sortDesc: b
 
 export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Promise<Pool> {
 	const sortDesc = opts.sortDesc ?? true;
-	const snapshot = await loadPoolSnapshot(db, opts.limit);
-	const [stats, pool] = await Promise.all([
-		overview(db),
-		snapshot && snapshot.usable
-			? Promise.resolve({ rows: snapshot.rows, version: snapshot.version, snapshot: true as const })
-			: // Row-needing rebuild callers (crawler renders, ?family= requests)
-				// parse the freshly built payload; that parse may still cross
-				// the CPU wall, but rebuildPoolSnapshot has already committed
-				// the snapshot write by then, so the next request fast-paths.
-				rebuildPoolSnapshot(db).then((r) => ({
-					rows: JSON.parse(r.ipsJSON) as IPRow[],
-					version: r.version,
-					snapshot: false as const,
-				})),
-	]);
+	let snapshot = await loadPoolSnapshot(db, opts.limit);
+	if (!snapshot || !snapshot.usable) {
+		// Rebuild D1-side (worker CPU ~1ms), then re-read rows with the
+		// caller's limit applied -- parsing only the first `limit` chunks
+		// keeps the crawler's CPU proportional to the cap, not the pool.
+		await rebuildPoolSnapshot(db);
+		snapshot = await loadPoolSnapshot(db, opts.limit);
+	}
+	const stats = await overview(db);
+	if (!snapshot) {
+		return { ips: [], scanMode: stats.scanMode, stats, version: 0, snapshot: false };
+	}
 
-	let ips: IPRow[] = pool.rows;
-	// The rebuild path ignores loadPoolSnapshot's limit (it assembles from a
-	// live query), so apply the cap here too -- rebuild rows come back in the
-	// same natural order (last_seen DESC).
-	if (opts.limit && !pool.snapshot) ips = ips.slice(0, opts.limit);
+	let ips: IPRow[] = snapshot.rows;
 	if (opts.family === 4) ips = ips.filter((r) => !r.ip.includes(":"));
 	else if (opts.family === 6) ips = ips.filter((r) => r.ip.includes(":"));
 	ips = sortIPRows(ips, opts.sortBy, sortDesc);
 
-	return { ips, scanMode: stats.scanMode, stats, version: pool.snapshot ? pool.version : 0, snapshot: pool.snapshot };
+	return { ips, scanMode: stats.scanMode, stats, version: snapshot.version, snapshot: true };
 }
 
 // snapshotKnownGoodIPs returns every tracked IP for the scanner's
 // failure-filter (GET /ingest) -- zero-parse on both paths: a usable
 // snapshot is served by scanning the serialized payload for "ip" fields,
-// and a stale one is rebuilt from listKnownIPsJSON (D1-side serialization)
-// before the same scan. The scanner's hourly fetch doubles as the
-// snapshot's background refresher.
+// and a stale one is rebuilt D1-side before the same scan. The scanner's
+// 45m fetches are what keep the snapshot warm for crawler traffic.
 export async function snapshotKnownGoodIPs(db: D1Database): Promise<string[]> {
 	// Rebuild once the payload passes the refresh threshold (not the looser
-	// serve threshold) -- the scanner's 45m fetches are what keep the
-	// snapshot warm for crawler traffic.
-	const snap = await poolSnapshotPayload(db);
-	if (snap && snap.usable && snap.ageMs < SNAPSHOT_REFRESH_MS) return extractIPs(snap.ipsJSON);
-	const built = await rebuildPoolSnapshot(db);
-	return extractIPs(built.ipsJSON);
+	// serve threshold).
+	let snap = await poolSnapshotPayload(db);
+	if (!snap || !snap.usable || snap.ageMs >= SNAPSHOT_REFRESH_MS) {
+		snap = (await rebuildPoolSnapshot(db)) ?? snap;
+	}
+	return snap ? extractIPs(snap.ipsJSON) : [];
 }
 
 export async function loadPoolChanges(
