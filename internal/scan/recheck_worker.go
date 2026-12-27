@@ -66,10 +66,12 @@ func (s *Scanner) runRecheckFeeder(ctx context.Context, jobs chan<- ingest.PoolT
 				continue
 			}
 			clear(pool)
-			// FetchPool asks the server for one family (?family=N), but the
-			// split is applied client-side too -- the delta path filters by
-			// parsing addresses anyway, and this keeps a server that ignores
-			// the family param from cross-contaminating the two feeders.
+			// FetchPool fetches the full pool unfiltered and splits by
+			// family client-side: a ?family= request would take the
+			// server's filtered path (JSON parse + filter + re-stringify
+			// of every snapshot chunk), while the unfiltered one rides
+			// the zero-parse concatenation fast path. The client-side
+			// split parses addresses anyway, so it costs nothing extra.
 			ipv4, ipv6 := splitPoolByFamily(snapshot.Targets)
 			matching := ipv4
 			if ipv6Only {
