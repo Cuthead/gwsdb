@@ -549,7 +549,16 @@ export async function writePoolSnapshotD1(db: D1Database, version: number, gener
 				FROM ordered
 				LIMIT -1 OFFSET 0
 			)
-			SELECT chunk, ?, ?, json_group_array(rj) FROM chunked GROUP BY chunk
+			-- json_object's JSON subtype does not survive the materialized
+			-- CTE / window-function pass above (the LIMIT -1 OFFSET 0
+			-- materialization stores rj in an ephemeral table, which strips
+			-- it), so by aggregation time rj is plain TEXT and
+			-- json_group_array would quote-encode every row as a string.
+			-- json(rj) re-establishes the subtype from that TEXT right
+			-- before the aggregate; the subtype loss is why the Dec 2026
+			-- snapshot served ips:["{...}","{...}"] and broke the scanner
+			-- feeders and the home page (verified with a local SQLite repro).
+			SELECT chunk, ?, ?, json_group_array(json(rj)) FROM chunked GROUP BY chunk
 			UNION ALL
 			SELECT 0, ?, ?, '[]' WHERE NOT EXISTS (SELECT 1 FROM ip_pool)`,
 		)

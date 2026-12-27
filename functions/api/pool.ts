@@ -36,7 +36,10 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 
 	const cache = caches.default;
 	const cacheURL = new URL(context.request.url);
-	cacheURL.searchParams.set("schema", "3");
+	// schema 5: schema 4's brief window (the 00:22Z deploy) cached
+	// string-encoded ips bodies at several colos before the shape guard
+	// landed; the bump drops those cache entries with the old key.
+	cacheURL.searchParams.set("schema", "5");
 	cacheURL.searchParams.set("v", String(version));
 	const cacheKey = new Request(cacheURL.toString(), context.request);
 

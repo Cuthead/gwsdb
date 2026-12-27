@@ -146,6 +146,16 @@ async function loadPoolSnapshot(db: D1Database, limit?: number): Promise<PoolSna
 	for (const r of results) if (r.version > maxVersion) maxVersion = r.version;
 	const parts = results.filter((r) => r.version === maxVersion);
 
+	// Same shape guard as poolSnapshotPayload: "[\"" chunks are the Dec 2026
+	// string-encoded bug shape; JSON.parse would succeed with string
+	// elements and downstream row access would misbehave or throw.
+	for (const p of parts) {
+		if (p.payload !== "[]" && !p.payload.startsWith("[{")) {
+			console.error("pool: snapshot chunk has bad shape, forcing rebuild");
+			return null;
+		}
+	}
+
 	const rows: IPRow[] = [];
 	outer: for (const p of parts) {
 		for (const row of JSON.parse(p.payload) as IPRow[]) {
@@ -187,6 +197,21 @@ export async function poolSnapshotPayload(db: D1Database): Promise<PoolSnapshotP
 	let maxVersion = results[0]!.version;
 	for (const r of results) if (r.version > maxVersion) maxVersion = r.version;
 	const parts = results.filter((r) => r.version === maxVersion);
+
+	// Shape guard, zero-parse: every chunk must be an array of OBJECTS
+	// ("[{" or the empty pool's "[]"). A chunk starting with "[\"" is a
+	// string-encoded row array -- the Dec 2026 json1-subtype bug shape
+	// (see writePoolSnapshotD1), where each row got quote-wrapped and every
+	// consumer (Go feeders' decode, home.js, extractIPs' "ip": scan) broke.
+	// Without this guard a freshly-written bad snapshot holds usable=true
+	// for SNAPSHOT_MAX_AGE_MS and no request ever rebuilds it; with it the
+	// first serve flags it unusable and the caller's rebuild self-heals.
+	for (const p of parts) {
+		if (p.payload !== "[]" && !p.payload.startsWith("[{")) {
+			console.error("pool: snapshot chunk has bad shape, forcing rebuild");
+			return null;
+		}
+	}
 
 	const inner: string[] = [];
 	for (const p of parts) inner.push(p.payload.slice(1, -1));
