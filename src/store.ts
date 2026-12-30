@@ -402,7 +402,7 @@ interface OverviewAggregates {
 let overviewTotalsPersistFailedAt = 0;
 const OVERVIEW_PERSIST_BACKOFF_MS = 10 * 60 * 1000;
 
-async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggregates> {
+async function cachedOverviewAggregates(db: D1Database, waitUntil?: WaitUntil): Promise<OverviewAggregates> {
 	interface RevisionRow {
 		version: number;
 		total_ips: number | null;
@@ -429,10 +429,11 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 		totalKnownIPs: agg?.totalKnownIPs ?? 0,
 		totalChecks: agg?.totalChecks ?? 0,
 	};
-	// Fire-and-forget backfill: a concurrent isolate racing the recompute just
-	// writes the same numbers; correctness is unaffected (totals lag by
-	// design).
-	void db
+	// Persist through the caller's waitUntil when available (see the
+	// WaitUntil comment above for why a floating promise is not enough).
+	// Without context (tests, internal callers) fall back to void -- the
+	// stale-serve backoff below bounds the damage if it never lands.
+	const persist = db
 		.prepare(`UPDATE pool_revision SET total_ips = ?, total_checks = ?, totals_at = ? WHERE singleton = 1`)
 		.bind(out.totalKnownIPs, out.totalChecks, toSQLiteDateTime(new Date()))
 		.run()
@@ -440,12 +441,25 @@ async function cachedOverviewAggregates(db: D1Database): Promise<OverviewAggrega
 			overviewTotalsPersistFailedAt = Date.now();
 			console.error("overview: persist totals:", err);
 		});
+	if (waitUntil) waitUntil(persist);
 	return out;
 }
 
-export async function overview(db: D1Database): Promise<Stats> {
+// WaitUntil registers a promise on the current invocation so the runtime
+// keeps the isolate (and its in-flight I/O) alive until it settles. Pages
+// Functions' context.waitUntil is the only implementation. Overview's
+// totals persist MUST be registered through it: a floating `void`ed
+// promise is cancelled once the response is returned and the invocation's
+// registered work settles, so the UPDATE only landed when some other
+// waitUntil work happened to keep the isolate alive -- totals_at advanced
+// intermittently, and the 6h recompute gate degenerated into a recompute
+// roughly every hour (22 full ip_pool scans/day, 856k rows read, instead
+// of the intended 4 -- insights, Dec 2026).
+export type WaitUntil = (promise: Promise<unknown>) => void;
+
+export async function overview(db: D1Database, waitUntil?: WaitUntil): Promise<Stats> {
 	const [agg, lastCheck] = await Promise.all([
-		cachedOverviewAggregates(db),
+		cachedOverviewAggregates(db, waitUntil),
 		db
 			.prepare(`SELECT checked_at, scan_mode FROM ip_checks ORDER BY id DESC LIMIT 1`)
 			.first<{ checked_at: string | null; scan_mode: string | null }>(),

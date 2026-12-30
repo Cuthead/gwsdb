@@ -69,7 +69,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		if (!snap) {
 			return Response.json({ error: "pool snapshot unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
 		}
-		const stats = await overview(context.env.DB);
+		const stats = await overview(context.env.DB, context.waitUntil);
 		const body = `{"version":${snap.version},"ips":${snap.ipsJSON},"count":${snap.count},"scanMode":${JSON.stringify(
 			stats.scanMode,
 		)},"totalKnownIPs":${stats.totalKnownIPs},"totalChecks":${stats.totalChecks},"lastCheckAt":${JSON.stringify(
@@ -87,7 +87,11 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	// D1-side if it was stale), so the response's version is the snapshot's
 	// own version -- the version re-check/503 of the pre-snapshot live
 	// renders no longer applies.
-	const { ips, scanMode, stats, version: rowsVersion } = await loadPool(context.env.DB, { family });
+	const { ips, scanMode, stats, version: rowsVersion } = await loadPool(
+		context.env.DB,
+		{ family },
+		context.waitUntil,
+	);
 
 	// Snapshot rows no longer carry country/countryCode (home.js decodes
 	// them client-side from ptrList -- see geo.js -- so shipping the

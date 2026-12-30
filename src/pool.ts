@@ -15,6 +15,7 @@
 // so crawler traffic almost always finds a warm snapshot.
 import { formatTime } from "./html";
 import { listKnownIPsChanged, overview, poolVersion, writePoolSnapshotD1 } from "./store";
+import type { WaitUntil } from "./store";
 import type { IPStatus, Stats } from "./types";
 
 export interface IPRow {
@@ -84,23 +85,30 @@ export interface LoadPoolOptions {
 // The scanner's known-good fetch (internal/scan/flush.go) refreshes well
 // inside this window while it runs, so it mostly covers scanner downtime;
 // crawler traffic then falls back to rebuilding on demand.
-const SNAPSHOT_MAX_AGE_MS = 140 * 60 * 1000;
+//
+// Constraint when tuning this UP: a first-visit JS client syncs from the
+// snapshot's version via /api/pool/changes, and a delta wider than
+// CHANGES_RESET_LIMIT (3000 rows) is answered as reset -- which refetches
+// the same stale snapshot and loops until the next rebuild. Revision-moved
+// rows accrue at ~8 distinct IPs/min (insights, Dec 2026), so 330min
+// bounds the worst-case first-visit delta at ~2.6k rows, just under the
+// cap. If the revision write rate grows, this window or the reset limit
+// must give.
+const SNAPSHOT_MAX_AGE_MS = 330 * 60 * 1000;
 
 // SNAPSHOT_REFRESH_MS is the (tighter) staleness bound the scanner's
 // known-good fetch uses to decide whether to rebuild the snapshot while
-// serving from it. A rebuild now costs ~76k rows read (the pool grew, and
-// the ptr_cache join doubles the scan), so at the 45m fetch cadence a 40m
-// threshold meant 32 rebuilds/day = 2.4M rows read/day — over the read
-// budget alone. 130m refreshes every ~3rd fetch (~11/day, ~0.85M/day) and
-// crawler/nojs pages see at most ~2h-stale data; JS clients are unaffected
-// — their incremental sync reads live rows via /api/pool/changes.
-const SNAPSHOT_REFRESH_MS = 130 * 60 * 1000;
-
-// SNAPSHOT_CHUNK_BYTES targets ~60KB per chunk: comfortably under D1's
-// ~100KB SQL statement limit (chunk + JSON overhead + bound params) while
-// keeping a ~24k-row payload at ~85 chunks, so a serve reads ~85 rows and
-// a rebuild's DELETE + ~85 INSERTs stay well inside one db.batch().
-const SNAPSHOT_CHUNK_BYTES = 60_000;
+// serving from it. A rebuild is the single most expensive recurring query
+// in the system: measured ~311k rows read and ~425ms of SQL each (insights
+// Dec 2026 -- the ROW_NUMBER sort, the running-sum window, and the GROUP
+// BY each pass over the pool, multiplying the ~37k-row scan ~8x; the
+// worker still only binds ~50 bytes). At the 45m fetch cadence a 130m
+// threshold meant ~15 rebuilds/day = 4.67M rows read/day, three quarters
+// of ALL D1 reads. 300m refreshes every ~5h (~4.8/day, ~1.5M/day);
+// crawler/nojs pages see at most ~5.5h-stale data, and JS clients are
+// unaffected -- their incremental sync reads live rows via
+// /api/pool/changes.
+const SNAPSHOT_REFRESH_MS = 300 * 60 * 1000;
 
 interface SnapshotChunkRow {
 	id: number;
@@ -329,7 +337,7 @@ export function sortIPRows(ips: IPRow[], sortBy: string | undefined, sortDesc: b
 
 // --- Public entry points ----------------------------------------------------
 
-export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Promise<Pool> {
+export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}, waitUntil?: WaitUntil): Promise<Pool> {
 	const sortDesc = opts.sortDesc ?? true;
 	let snapshot = await loadPoolSnapshot(db, opts.limit);
 	if (!snapshot || !snapshot.usable) {
@@ -339,7 +347,7 @@ export async function loadPool(db: D1Database, opts: LoadPoolOptions = {}): Prom
 		await rebuildPoolSnapshot(db);
 		snapshot = await loadPoolSnapshot(db, opts.limit);
 	}
-	const stats = await overview(db);
+	const stats = await overview(db, waitUntil);
 	if (!snapshot) {
 		return { ips: [], scanMode: stats.scanMode, stats, version: 0, snapshot: false };
 	}
@@ -372,10 +380,11 @@ export async function loadPoolChanges(
 	afterRevision: number,
 	throughRevision: number,
 	limit?: number,
+	waitUntil?: WaitUntil,
 ): Promise<Pool> {
 	const [known, stats] = await Promise.all([
 		listKnownIPsChanged(db, afterRevision, throughRevision, limit),
-		overview(db),
+		overview(db, waitUntil),
 	]);
 	return { ips: known.map(toIPRow), scanMode: stats.scanMode, stats, version: throughRevision, snapshot: false };
 }

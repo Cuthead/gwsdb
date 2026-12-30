@@ -42,7 +42,13 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 		return response;
 	}
 
-	const { ips, scanMode, stats } = await loadPoolChanges(context.env.DB, since, version, CHANGES_RESET_LIMIT);
+	const { ips, scanMode, stats } = await loadPoolChanges(
+		context.env.DB,
+		since,
+		version,
+		CHANGES_RESET_LIMIT,
+		context.waitUntil,
+	);
 	// A delta this wide means a rollback/eviction wave re-stamped most of the
 	// pool's revisions above the client's cursor (D1 metrics showed ~19.5k
 	// rows read per call, 2.6M/day total, after a Time Travel restore).

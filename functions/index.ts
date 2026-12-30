@@ -293,7 +293,11 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 	// the rows actually rendered (the JS view does the same client-side),
 	// then apply the status filter and the requested sort over the
 	// enriched subset.
-	const { ips: naturalRows, scanMode, stats } = await loadPool(context.env.DB, { family, limit: CRAWLER_TABLE_CAP });
+	const { ips: naturalRows, scanMode, stats } = await loadPool(
+		context.env.DB,
+		{ family, limit: CRAWLER_TABLE_CAP },
+		context.waitUntil,
+	);
 	const capped = naturalRows.length >= CRAWLER_TABLE_CAP;
 	for (const row of naturalRows) {
 		if (row.ptrList.length > 0) {
